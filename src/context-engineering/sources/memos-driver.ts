@@ -149,7 +149,7 @@ interface OpenProject {
 export class MemosDriver implements SourceDriver {
   readonly name = 'memos' as const;
   private readonly projects = new Map<string, OpenProject>();
-  /** Per project: results of background searches (AI-filtered), newest last. */
+  /** Per project+session: results of background searches (AI-filtered), newest last. */
   private readonly recalled = new Map<string, RecalledHit[]>();
   private failedAt = 0;
   private closed = false;
@@ -195,13 +195,15 @@ export class MemosDriver implements SourceDriver {
     );
     if (this.options.schedule) {
       const prompt = query.prompt;
-      this.options.schedule(() => this.searchInBackground(root, prompt));
+      const sessionId = query.sessionId;
+      this.options.schedule(() => this.searchInBackground(root, prompt, sessionId));
     }
     // Earlier background results (AI-filtered for an earlier prompt). Our ranker still decides
     // whether they fit this prompt (shared-word gate), and echoes of this prompt are dropped.
+    const recallKey = `${root}::${query.sessionId ?? ''}`;
     const seen = new Set(live.map((c) => c.ref));
-    const fresh = (this.recalled.get(root) ?? []).filter((r) => this.now() - r.at < RECALL_KEEP_MS);
-    this.recalled.set(root, fresh);
+    const fresh = (this.recalled.get(recallKey) ?? []).filter((r) => this.now() - r.at < RECALL_KEEP_MS);
+    this.recalled.set(recallKey, fresh);
     const earlier = fresh
       .map((r) => r.candidate)
       .filter((c) => !seen.has(c.ref) && !isEcho(c.text, query.prompt))
@@ -209,7 +211,7 @@ export class MemosDriver implements SourceDriver {
     return [...live, ...earlier.reverse()];
   }
 
-  private async searchInBackground(root: string, prompt: string): Promise<void> {
+  private async searchInBackground(root: string, prompt: string, sessionId?: string): Promise<void> {
     const entry = this.projects.get(root);
     if (!entry?.core) return;
     const result = await this.use(root, entry, (core) =>
@@ -217,9 +219,10 @@ export class MemosDriver implements SourceDriver {
     ).catch(() => undefined);
     const found = toCandidates(result, prompt, this.options.minScore ?? 0.4);
     if (found.length === 0) return;
-    const pool = (this.recalled.get(root) ?? []).filter((r) => !found.some((c) => c.ref === r.candidate.ref));
+    const recallKey = `${root}::${sessionId ?? ''}`;
+    const pool = (this.recalled.get(recallKey) ?? []).filter((r) => !found.some((c) => c.ref === r.candidate.ref));
     for (const candidate of found) pool.push({ candidate, at: this.now() });
-    this.recalled.set(root, pool.slice(-RECALL_MAX));
+    this.recalled.set(recallKey, pool.slice(-RECALL_MAX));
   }
 
   /** Save one finished turn (background job in the worker; after the reply on the desktop). */

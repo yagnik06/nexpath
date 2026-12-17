@@ -202,6 +202,18 @@ const INTENT_MENU_BLOCK = [
 // the failed block's text and the full measurement record live with the acceptance runner.
 
 /**
+ * Task-continuity observation: detects when the CURRENT prompt starts a brand-new
+ * unrelated task/feature inside an ongoing chat so callers can isolate stale Task 1
+ * stage/history/memory without firing falsely on follow-up work or recall asks.
+ */
+const TASK_CONTINUITY_BLOCK = [
+  'TASK CONTINUITY CHECK (evaluate BEFORE stage and signals):',
+  'Compare the LAST prompt (`[N]`) against the EARLIER prompts (`[1]..[N-1]`) in the user message:',
+  '- Set "task_continuity": "new_unrelated_task" when earlier prompts worked on one feature, module, or domain (e.g. payment webhook handling, authentication tokens, or schema migrations) and the LAST prompt clearly shifts to a different unrelated feature, module, or domain (e.g. UI theme styling, CSV export streaming, or search indexing), OR explicitly states the prior task is complete and starts a new task.',
+  '- Set "task_continuity": "same_task" when the LAST prompt continues, debugs, adds tests for, refactors, fixes CI/build/config for (e.g. fixing a failing Vitest/workflow check before merging), reviews, documents, or deploys the SAME feature/module/domain, is a short follow-up ("ok", "continue"), or explicitly asks to summarize, recap, or revisit the earlier task itself (e.g. "summarize what we built in Task 1").',
+].join('\n');
+
+/**
  * The stable system prompt — the prefix-cache lever. This is a module constant and
  * MUST stay free of per-call values (the dynamic window/profile go in the user
  * message) so the provider can prefix-cache it across every prompt.
@@ -220,6 +232,8 @@ export const STAGE_CLASSIFIER_SYSTEM_PROMPT = [
   '- Review/Testing — verifying correctness: unit/integration tests, running the tests, regression, coverage, reviewing code, edge cases, "does this match the spec".',
   '- Release — shipping to an environment: deploy, publish, push to prod, go live, release a version, tag, changelog, CI/CD pipeline, rollback procedure.',
   '- Feedback Loop — reacting to real usage: user-reported bugs, production incidents, hotfixes, post-launch feedback, monitoring alerts, planning the next iteration.',
+  '',
+  TASK_CONTINUITY_BLOCK,
   '',
   'HOW TO CLASSIFY — assess INTENT and BEHAVIOUR, not exact keyword match. Weight what the developer is',
   'actually doing over the specific vocabulary they use; low keyword precision is normal, especially for',
@@ -260,6 +274,9 @@ export const STAGE_CLASSIFIER_SYSTEM_PROMPT = [
   '{',
   '  "stage": "<one of: Idea | PRD/Spec | Architecture | Task Breakdown | Implementation | Review/Testing | Release | Feedback Loop>",',
   '  "stage_confidence": <0.0-1.0>,',
+  '  "earlier_topic": "<2-4 words naming topic of [1]..[N-1], or none>",',
+  '  "current_topic": "<2-4 words naming topic of [N]>",',
+  '  "task_continuity": "<one of: same_task | new_unrelated_task>",',
   '  "signals_present": ["<signal_key>"],',
   '  "signals_absent": ["<signal_key>"],',
   '  "fire_decision_session": <true|false>,',
@@ -327,6 +344,8 @@ export interface ParsedStageReply {
   sensitiveActionReason?: string;
   /** The model's noun-phrase name for a proposed action. Captured for the record; consumed by nothing. */
   sensitiveActionName?: string;
+  /** True when the model explicitly classified the current prompt as starting a new unrelated task. */
+  taskShifted: boolean;
   reason: string;
 }
 
@@ -362,6 +381,8 @@ export interface StageClassifierResult {
   sensitiveActionReason?: string;
   /** The model's noun-phrase name for a proposed action. Captured for the record; consumed by nothing. */
   sensitiveActionName?: string;
+  /** True when the current prompt begins a new unrelated task inside the same chat/window. */
+  taskShifted: boolean;
   reason: string;
   /** True when this result came from the local fallback (the model was unavailable). */
   degraded: boolean;
@@ -478,6 +499,8 @@ export function parseStageClassifierReply(raw: string, minConfidence = STAGE2_LL
   const sensitiveActionReason = typeof p.sensitive_action_reason === 'string' && p.sensitive_action_reason.trim().length > 0
     ? p.sensitive_action_reason
     : undefined;
+  // Softly parsed: older or partial replies omit task_continuity and default safely to same_task.
+  const taskShifted = p.task_continuity === 'new_unrelated_task';
 
   return {
     stage,
@@ -494,6 +517,7 @@ export function parseStageClassifierReply(raw: string, minConfidence = STAGE2_LL
     sectionRelevanceOrder,
     sensitiveActionVerdict,
     sensitiveActionReason,
+    taskShifted,
     reason: p.reason as string,
   };
 }
@@ -519,6 +543,7 @@ function toResult(parsed: ParsedStageReply): StageClassifierResult {
     sectionRelevanceOrder: parsed.sectionRelevanceOrder,
     sensitiveActionVerdict: parsed.sensitiveActionVerdict,
     sensitiveActionReason: parsed.sensitiveActionReason,
+    taskShifted: parsed.taskShifted,
     reason: parsed.reason,
     degraded: false,
   };
@@ -543,6 +568,7 @@ async function degrade(promptText: string): Promise<StageClassifierResult> {
     signalsAbsent: [],
     fireRecommendation: false,
     selectedSignalKey: '',
+    taskShifted: false,
     reason: 'degraded: local classifier fallback (model unavailable)',
     degraded: true,
   };
@@ -563,9 +589,22 @@ const VERIFICATION_RE =
  * blocked upstream) and the advisory is suppressed. Runs on BOTH the model path and the
  * local fallback (the fallback cascade cannot make this distinction on its own).
  */
-export function applyReleaseGuard(result: StageClassifierResult, windowText: string): StageClassifierResult {
+export function applyReleaseGuard(
+  result: StageClassifierResult,
+  windowText: string,
+  promptText?: string,
+): StageClassifierResult {
   if (result.classification.stage !== 'release') return result;
-  if (!SCAFFOLDING_RE.test(windowText) || VERIFICATION_RE.test(windowText)) return result;
+  const textToCheck = result.taskShifted && promptText !== undefined ? promptText : windowText;
+  if (result.taskShifted && promptText !== undefined && !VERIFICATION_RE.test(promptText)) {
+    return {
+      ...result,
+      classification: { ...result.classification, confidence: 0, allScores: { release: 0 } },
+      fireRecommendation: false,
+      reason: `${result.reason} [release suppressed: task shifted without a release token in current prompt]`,
+    };
+  }
+  if (!SCAFFOLDING_RE.test(textToCheck) || VERIFICATION_RE.test(textToCheck)) return result;
   return {
     ...result,
     classification: { ...result.classification, confidence: 0, allScores: { release: 0 } },
@@ -643,5 +682,5 @@ export async function classifyStage(
     if (!providerAnswered) config?.onProviderError?.(extractApiError(err, 'openai'));
     result = await degrade(input.promptText);
   }
-  return applyReleaseGuard(result, windowText);
+  return applyReleaseGuard(result, windowText, input.promptText);
 }

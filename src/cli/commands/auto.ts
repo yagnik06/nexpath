@@ -94,7 +94,7 @@ import {
 } from '../../env/env-tier-promotion.js';
 import { computeWorkStyleProfile } from '../../classifier/work-style-traits.js';
 import { readParamEvents, type ParamEvent } from '../../telemetry/param-events.js';
-import { getProjectEnvFacts } from '../../store/env-facts.js';
+import { getProjectEnvFacts, clearPromptDerivedFacts } from '../../store/env-facts.js';
 import { cachedPromptDerivedFactsV1, refreshPromptDerivedFactsIfDueV1 } from '../../prompt-enhancement/prompt-derived-facts-refresh.js';
 import {
   promptHistoryAcceptanceExpectationsV1,
@@ -332,7 +332,157 @@ function promptEnhancementBodyHasNoLlmWordingV1(
   return result?.currentBody?.composerMode === 'baseline_deterministic_render';
 }
 
-export function buildPromptEnhancementGroundingRefsV1(store: Store, projectRoot: string, signalKeys: readonly string[]): {
+const SUMMARY_RECALL_RE =
+  /(?:\b(?:summari[sz]e|recap|summary|overview|revisit)\b[^.?!\n]{0,80}\b(?:task\s*1|previous\s+task|prior\s+task|earlier\s+task|first\s+task|earlier\s+work|prior\s+work|what\s+we\s+(?:built|did|made|implemented)|(?:we\s+)?(?:built|did|made|implemented|finished|completed)\s+(?:earlier|previously|before)|so\s+far)\b|\b(?:what|how|remember\s+how|what\s+(?:approach|pattern|solution|way))\s+(?:(?:did|have)\s+we|we)\b[^.?!\n]{0,80}\b(?:in\s+)?(?:task\s*1|(?:the\s+)?(?:previous|prior|earlier|first)\s+task|earlier\s+work|prior\s+work)\b|\bwhat\s+(?:did|have)\s+we\s+(?:build|built|do|done|implement(?:ed)?|make|made)\s+(?:in\s+task\s*1|earlier|previously|before|so\s+far)\b|\b(?:same\s+(?:approach|pattern|logic|way|setup|handling|fix)|like\s+we\s+did|as\s+we\s+did)\b[^.?!\n]{0,40}\b(?:for|in|with|on)?\s*(?:task\s*1|(?:the\s+)?(?:previous|prior|earlier|first)\s+task)\b)/i;
+
+const EXPLICIT_TASK_SHIFT_RE =
+  /(?:\b(?:task\s*\d+\s+(?:is\s+)?(?:done|finished|complete(?:d)?)|finished\s+(?:that|the\s+previous)\s+task|moving\s+on\s+to\s+(?:a\s+)?(?:new|next|unrelated|different|task\s*\d+)|start(?:ing)?\s+(?:a\s+)?(?:brand[- ]new|fresh|unrelated|different)\s+task|new\s+unrelated\s+task|completely\s+new\s+task|switching\s+to\s+(?:a\s+)?(?:new|different)\s+(?:task|feature|module)|(?:switch(?:ing)?|go(?:ing)?|return(?:ing)?|head(?:ing)?)\s+back\s+to\s+(?:task\s*\d+|(?:the\s+)?(?:previous|prior|first|earlier)\s+task|[a-z0-9_.-]+(?:\/[a-z0-9_.-]+)+\.[a-z0-9]+))\b|\bnow\s+let'?s\s+(?:start|build|work\s+on)\s+(?:something\s+(?:new|else|different)|a\s+(?:new|different)\s+(?:task|feature))\b)/gi;
+
+const QUOTED_LITERAL_RE = /(?:^|[\s([{:=>])("[^"\n]{1,200}"|'[^'\n]{1,200}'|`[^`\n]{1,200}`)/g;
+const SHIFT_CONDITIONAL_OR_NEGATION_RE =
+  /\b(?:once|when|if|until|after|before|unless|assuming|suppose|do\s+not|don't|dont|never|cannot|can't|not\s+(?:yet|assume|mark|consider))\b/i;
+
+function hasExplicitTaskShiftCue(promptText: string): boolean {
+  const unquoted = promptText.replace(QUOTED_LITERAL_RE, ' ');
+  EXPLICIT_TASK_SHIFT_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = EXPLICIT_TASK_SHIFT_RE.exec(unquoted)) !== null) {
+    const start = match.index;
+    const prefix = unquoted.slice(Math.max(0, start - 64), start);
+    // Inspect only the current sentence/clause so an earlier sentence condition cannot hide a new cue.
+    const clause = prefix.split(/[.!?;:\n—–]/).pop() ?? prefix;
+    if (!SHIFT_CONDITIONAL_OR_NEGATION_RE.test(clause)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const RELEASE_VERIFICATION_TOKEN_RE =
+  /\b(deploy|deploying|deployed|publish(?:ing|ed)?|ship(?:ping|ped)?|go live|going live|push to prod|pushing to prod|roll ?back|release notes|tag(?:ging)? (?:a |the )?(?:release|version)|cut(?:ting)? (?:a |the )?release|tests? (?:are )?passing|passing tests|ready to ship|qa (?:approved|sign))\b/i;
+
+const SHIFT_STOP_WORDS = new Set([
+  'this', 'that', 'with', 'from', 'into', 'about', 'have', 'will', 'would', 'could', 'should',
+  'what', 'when', 'where', 'which', 'there', 'their', 'these', 'those', 'then', 'than', 'only',
+  'also', 'just', 'make', 'need', 'want', 'please', 'help', 'code', 'file', 'files', 'check',
+  'update', 'create', 'build', 'implement', 'using', 'used', 'work', 'working', 'task', 'feature',
+  'core', 'list', 'component', 'components', 'scaffold', 'main', 'handler', 'types', 'module',
+  'suite', 'unit', 'tests', 'verify', 'pass', 'passes', 'passing', 'commit', 'clean', 'lint',
+  'format', 'warning', 'warnings', 'refactor', 'comments', 'docs', 'jsdoc', 'edge', 'cases',
+]);
+
+function extractShiftTokens(text: string): Set<string> {
+  const out = new Set<string>();
+  const rawTokens = text.match(/[a-zA-Z0-9_]{4,}/g) ?? [];
+  for (const raw of rawTokens) {
+    const lower = raw.toLowerCase();
+    if (!SHIFT_STOP_WORDS.has(lower)) {
+      out.add(lower);
+    }
+    // Split snake_case and camelCase identifiers so related terms (order_id vs order_status) match.
+    const parts = raw
+      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .toLowerCase()
+      .split(/[^a-z0-9]+/);
+    for (const part of parts) {
+      if (part.length >= 4 && !SHIFT_STOP_WORDS.has(part)) {
+        out.add(part);
+      }
+    }
+  }
+  return out;
+}
+
+const INFRA_TOOLING_DIRS = new Set([
+  '.github', 'workflows', '.gitlab', '.circleci', '.husky', '.vscode', 'scripts',
+]);
+
+function isSupportToolingPath(filePath: string): boolean {
+  const norm = filePath.replace(/\\/g, '/').toLowerCase();
+  const base = norm.split('/').pop() ?? '';
+  if (norm.split('/').some((seg) => INFRA_TOOLING_DIRS.has(seg))) return true;
+  return /^(?:package\.json|package-lock\.json|pnpm-lock\.yaml|tsconfig(?:\.[^.]+)?\.json|vitest\.config\.[^.]+|dockerfile|\.eslintrc.*)$/.test(base);
+}
+
+function moduleFolderKey(filePath: string): string | undefined {
+  if (isSupportToolingPath(filePath)) return undefined;
+  const parts = filePath.replace(/\\/g, '/').split('/').filter(Boolean);
+  if (parts.length <= 1) return undefined;
+  const dirs = parts
+    .slice(0, -1)
+    .filter((p) => !['src', 'lib', 'app', 'packages', 'dist', 'test', 'tests', '__tests__', 'spec', 'specs'].includes(p));
+  return dirs.length > 0 ? dirs[0] : undefined;
+}
+
+/**
+ * Returns true when the prompt explicitly asks to summarize, recap, or revisit
+ * Task 1 / prior work. Used to lift cross-task filters temporarily for one turn
+ * without resetting Task 2 session state.
+ */
+export function isSummaryOrRecallRequest(promptText: string): boolean {
+  return SUMMARY_RECALL_RE.test(promptText);
+}
+
+const FILE_PATH_TOKEN_RE = /(?:^|[\s([{"'`])((?:\.[a-z0-9_.-]+|[a-z0-9_.-]+)(?:\/[a-z0-9_.-]+)+\.[a-z0-9]+)/gi;
+
+function extractFilePathsFromText(text: string): string[] {
+  const matches: string[] = [];
+  FILE_PATH_TOKEN_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = FILE_PATH_TOKEN_RE.exec(text)) !== null) {
+    if (m[1]) matches.push(m[1]);
+  }
+  return matches;
+}
+
+/**
+ * Deterministic Point-1 safeguard behind the LLM classifier's `task_continuity` flag:
+ * catches explicit new-task switch phrasing, or a switch to a distinct module directory
+ * paired with zero meaningful token overlap across >=3 prior prompts.
+ */
+export function detectDeterministicTaskShift(input: {
+  promptText: string;
+  recentTaskPrompts: readonly string[];
+  activeFilePath?: string;
+  recentModifiedFiles?: readonly string[];
+}): boolean {
+  if (input.recentTaskPrompts.length === 0 || isSummaryOrRecallRequest(input.promptText)) {
+    return false;
+  }
+  if (hasExplicitTaskShiftCue(input.promptText)) {
+    return true;
+  }
+  if (input.recentTaskPrompts.length < 3) {
+    return false;
+  }
+  const currentPaths = [
+    ...(input.activeFilePath ? [input.activeFilePath] : []),
+    ...extractFilePathsFromText(input.promptText),
+  ];
+  const activeDir = currentPaths.map(moduleFolderKey).find((d): d is string => Boolean(d));
+  if (!activeDir) return false;
+  const recentWindow = input.recentTaskPrompts.slice(-5);
+  const recentDirs = [
+    ...(input.recentModifiedFiles ?? []),
+    ...extractFilePathsFromText(input.recentTaskPrompts.join(' ')),
+  ]
+    .map(moduleFolderKey)
+    .filter((d): d is string => Boolean(d));
+  const hasPriorOtherModule = recentDirs.some((d) => d !== activeDir);
+  const historyMentionsActiveDir = recentWindow.some((p) => p.toLowerCase().includes(activeDir));
+  if (!hasPriorOtherModule || historyMentionsActiveDir) {
+    return false;
+  }
+  const currentTokens = extractShiftTokens(input.promptText);
+  if (currentTokens.size < 4) return false;
+  const historyTokens = extractShiftTokens(recentWindow.join(' '));
+  for (const token of currentTokens) {
+    if (historyTokens.has(token)) return false;
+  }
+  return true;
+}
+
+export function buildPromptEnhancementGroundingRefsV1(store: Store, projectRoot: string, signalKeys: readonly string[], minPromptId?: number): {
   rightGoodWorkStyleEnvRuntimeRefs: readonly string[];
   paramEventChannels: readonly string[];
   sourceOnlyHardFactRefs: readonly string[];
@@ -457,7 +607,7 @@ export function buildPromptEnhancementGroundingRefsV1(store: Store, projectRoot:
     // ⛔ FREE: pure string matching over prompts already in hand. No provider call.
     // Oldest-last, matching the miner's own convention so both lanes read the same stretch of
     // history in the same order.
-    const recentPromptTexts = getRecentPrompts(store, projectRoot, PROMPT_HISTORY_SIGNAL_WINDOW_V1)
+    const recentPromptTexts = getRecentPrompts(store, projectRoot, PROMPT_HISTORY_SIGNAL_WINDOW_V1, minPromptId)
       .map((record) => record.text)
       .reverse();
     for (const signal of promptHistorySensitiveActionSignalsV1(recentPromptTexts)) {
@@ -514,7 +664,7 @@ export function buildPromptEnhancementGroundingRefsV1(store: Store, projectRoot:
   //
   // ⛔ FREE: the same in-hand prompts, matched as strings. No provider call.
   try {
-    const expectationPrompts = getRecentPrompts(store, projectRoot, PROMPT_HISTORY_EXPECTATION_WINDOW_V1)
+    const expectationPrompts = getRecentPrompts(store, projectRoot, PROMPT_HISTORY_EXPECTATION_WINDOW_V1, minPromptId)
       .map((record) => record.text)
       .reverse();
     for (const [index, expectation] of promptHistoryAcceptanceExpectationsV1(expectationPrompts).entries()) {
@@ -612,6 +762,8 @@ export function buildPromptEnhancementRequestForAuto(input: {
    * where the fail-closed default applies.
    */
   triggerEligibility?: PromptEnhancementSourceEligibilityStateV1;
+  /** Optional minimum prompt row ID scoping recent history to the active task (cleared on recall asks). */
+  minPromptId?: number;
 }): PromptEnhancementPrepareRequestV1 {
   const promptIndex = input.session.current.promptCount - 1;
   const currentStage = input.session.current.currentStage;
@@ -674,7 +826,7 @@ export function buildPromptEnhancementRequestForAuto(input: {
     ...(triggerKind === 'stage_transition' ? [promptEnhancementStageSignalKeyV1(input.previousStage, currentStage)] : []),
     ...(absenceSignal ? [promptEnhancementAbsenceSignalKeyV1(absenceSignal)] : []),
   ];
-  const grounding = buildPromptEnhancementGroundingRefsV1(input.store, input.auto.projectRoot, groundingSignalKeys);
+  const grounding = buildPromptEnhancementGroundingRefsV1(input.store, input.auto.projectRoot, groundingSignalKeys, input.minPromptId);
 
   return {
     schemaVersion: PROMPT_ENHANCEMENT_CONTRACT_VERSION,
@@ -1245,6 +1397,8 @@ export async function runAuto(
     else upsertPendingPromptEnhancement(store, row);
   };
   let cachedF1Result: import('../../context-engineering/index.js').EnhancementResultWithSections | undefined = undefined;
+  let taskBoundaryAtMsForF1: number | undefined = undefined;
+  let allowCrossTaskRecallForF1 = false;
   const getF1Result = async (promptText: string, projectRoot: string): Promise<import('../../context-engineering/index.js').EnhancementResultWithSections | undefined> => {
     if (cachedF1Result !== undefined) return cachedF1Result;
     try {
@@ -1252,13 +1406,20 @@ export async function runAuto(
       // dedup spans every session, so a fact shown once is never shown again.
       cachedF1Result = await prepareFeature1PromptEnhancement(
         promptText,
-        { ...options?.host?.feature1Context, workspacePath: projectRoot, store, sessionId: feature1SessionId() },
+        {
+          ...options?.host?.feature1Context,
+          workspacePath: projectRoot,
+          store,
+          sessionId: feature1SessionId(),
+          taskBoundaryAtMs: taskBoundaryAtMsForF1,
+        },
         // Memory only: Nexpath's writer does the writing, so no Feature 1 LLM rewrite here.
         // v1(a): with the tools switched on, MemOS / OpenClaw / codebase-memory-mcp answer
         // through the background worker; without them (or when it is down) this is V1.
         {
           recordDelivery: false,
           skipLlmRewrite: true,
+          allowCrossTaskRecall: allowCrossTaskRecallForF1,
           ...(options?.host?.feature1Sources?.length
             ? { sources: options.host.feature1Sources }
             : !options?.host && getConfig(store.db, FEATURE1_TOOLS_CONFIG_KEY) === 'on'
@@ -1322,6 +1483,8 @@ export async function runAuto(
     return prepared.result;
   };
 
+  const hostSessionId = options?.host?.feature1SessionId;
+
   // ── -1. Advisory-injected prompt guard ──────────────────────────────────────
   // When the stop hook injects an advisory option as a new Claude turn (block decision),
   // Claude Code fires UserPromptSubmit with that option text — it arrives here like any
@@ -1337,7 +1500,7 @@ export async function runAuto(
     // loads: two maturity graduation observations and two boundary records for one boundary.
     // The state this returns is unchanged by the flag; only the closing side effects are left
     // to the real load below.
-    const guardMgr = SessionStateManager.load(store, input.projectRoot, Date.now(), { endPreviousSession: false });
+    const guardMgr = SessionStateManager.load(store, input.projectRoot, Date.now(), { endPreviousSession: false, hostSessionId });
     const injectedText = guardMgr.current.lastInjectedPrompt ?? null;
     if (injectedText !== null) {
       guardMgr.clearInjectedPrompt(store);
@@ -1391,10 +1554,21 @@ export async function runAuto(
   }
 
   // ── 0. Persist prompt text — runs before classifier so prompt is stored even if pipeline errors ──
-  insertPrompt(store, { projectRoot: input.projectRoot, promptText: input.promptText, agent: ACTIVE_AGENT_ID });
+  const currentPromptId = insertPrompt(store, {
+    projectRoot: input.projectRoot,
+    promptText: input.promptText,
+    agent: ACTIVE_AGENT_ID,
+    sessionId: hostSessionId,
+  });
 
   // ── 1. Load session state ────────────────────────────────────────────────────
-  const mgr = SessionStateManager.load(store, input.projectRoot);
+  const mgr = SessionStateManager.load(store, input.projectRoot, Date.now(), { hostSessionId });
+  if (mgr.current.promptCount === 0 && mgr.current.taskBoundaryPromptId === undefined) {
+    mgr.setTaskBoundaryIfUnset(store, currentPromptId, Date.now());
+    if (getRecentPrompts(store, input.projectRoot, 2).length > 1) {
+      clearPromptDerivedFacts(store, input.projectRoot);
+    }
+  }
   // Record the coding-agent's current mode (when the hook reported it) before the
   // pipeline builds its runtime context; persisted by processPrompt below.
   mgr.setAgentMode(input.currentAgentMode);
@@ -1415,7 +1589,7 @@ export async function runAuto(
       });
     } catch { /* trajectory recording is non-fatal */ }
   }
-  const prevStage: Stage = mgr.current.currentStage;
+  let prevStage: Stage = mgr.current.currentStage;
   logger.debug('session_loaded', { promptCount: mgr.current.promptCount, stage: prevStage, project: input.projectRoot });
   writeTelemetry(input.projectRoot, 'prompt_received', { promptCount: mgr.current.promptCount }, store);
 
@@ -1554,7 +1728,7 @@ export async function runAuto(
   // BEFORE the await below so both are in flight across it — the concurrency is unchanged either way.
   const queueRank = startQueueRankMicroCallV1(rankCandidateKeys, rankRecentPrompts, openai as any);
   logger.info('queue_rank_start', { promptCountBefore: mgr.current.promptCount, n: rankCandidateKeys.length, outcome: queueRank.outcome() });
-  const stageResult = await stagePromise;
+  let stageResult = await stagePromise;
   microClearance.abort();
   const settledClearance = microClearance.read();
   // Observability for the capture/failure rate (the I1 lesson, applied here from day one):
@@ -1562,6 +1736,57 @@ export async function runAuto(
   // gated-out is normal, pending_or_failed counts against the reliability bound the owner
   // approved (≤ 1-in-20), and this line is what makes that bound readable from any run.
   logger.debug('sensitive_action_clearance_outcome', { outcome: microClearance.outcome() });
+
+  // ── 2.95. Task-shift detection & session boundary isolation (Point 1 safeguard) ──
+  const isRecall = isSummaryOrRecallRequest(input.promptText);
+  const deterministicShift = !isRecall && detectDeterministicTaskShift({
+    promptText: input.promptText,
+    recentTaskPrompts: mgr.current.promptHistory.map((p) => p.text),
+    activeFilePath: options?.host?.feature1Context?.activeFilePath,
+    recentModifiedFiles: options?.host?.feature1Context?.recentModifiedFiles,
+  });
+  let staleQueueRankDiscarded = false;
+  const didTaskShift = !isRecall && (stageResult.taskShifted || deterministicShift);
+  if (didTaskShift) {
+    logger.info('task_shift_detected', {
+      promptCountBefore: mgr.current.promptCount,
+      llmShifted: stageResult.taskShifted,
+      deterministicShift,
+      fromStage: prevStage,
+    });
+    mgr.resetTaskBoundary(store, currentPromptId, Date.now());
+    clearPromptDerivedFacts(store, input.projectRoot);
+    prevStage = 'idea';
+    staleQueueRankDiscarded = true;
+    queueRank.abort();
+    rankCandidateKeys = [];
+
+    const needsCleanStageReRun = !stageResult.degraded && (
+      (!stageResult.taskShifted && deterministicShift)
+      || (stageResult.classification.stage === 'release' && !RELEASE_VERIFICATION_TOKEN_RE.test(input.promptText))
+    );
+    if (needsCleanStageReRun) {
+      const cleanResult = await classifyStage(
+        {
+          promptText: input.promptText,
+          window: [{ text: input.promptText }],
+          sessionStage: 'idea',
+          sessionConfidence: 0,
+          profile: mgr.current.profile,
+        },
+        openai,
+        {
+          minConfidence: freqConfig.stage2MinConfidence,
+          contextWindow: freqConfig.stage2ContextWindow,
+        },
+      );
+      stageResult = { ...cleanResult, taskShifted: true };
+    }
+  }
+  const effectiveMinPromptId = isRecall ? undefined : mgr.current.taskBoundaryPromptId;
+  taskBoundaryAtMsForF1 = isRecall ? undefined : mgr.current.taskBoundaryAtMs;
+  allowCrossTaskRecallForF1 = isRecall;
+
   if (settledClearance !== undefined) {
     // Merged into the SAME stageResult both request-build sites pass to the one threading
     // block, so the provenance field's producer changes with zero second wiring.
@@ -1680,7 +1905,7 @@ export async function runAuto(
       projectRoot: input.projectRoot,
       currentPromptCount: mgr.current.promptCount,
       // newest-first from the store; the miner reads the tail, so hand it oldest-first.
-      recentPrompts: getRecentPrompts(store, input.projectRoot, 5).map((r) => r.text).reverse(),
+      recentPrompts: getRecentPrompts(store, input.projectRoot, 5, effectiveMinPromptId).map((r) => r.text).reverse(),
     });
   };
   // F4: every blocked branch names the eligibility it is blocking WITH, so the fact built on that
@@ -1713,6 +1938,7 @@ export async function runAuto(
       // until verification round 4 traced the parameter and found it unused.
       triggerEligibility,
       streamBOutputs: [],
+      minPromptId: effectiveMinPromptId,
     });
     const preparation = await preparePromptEnhancementForAuto({ request, prepare: preparePromptEnhancementForRunAuto });
     logger.debug('prompt_enhancement_prepare_boundary', {
@@ -1981,7 +2207,7 @@ export async function runAuto(
     const qualifyingKeys = new Set(triggerResult.qualifyingFlags.map((f) => f.signalKey));
     // Read the ranked pick (synchronous — whatever settled beside the classifier), validate it against the
     // REAL queue, and only then let it replace today's file-order fallback. Tier 1 is untouched.
-    const rankedKey = queueRank.read();
+    const rankedKey = staleQueueRankDiscarded ? undefined : queueRank.read();
     queueRank.abort();
     const rankedUsable = rankedKey !== undefined && qualifyingKeys.has(rankedKey);
     // The tier-3 fallback is no longer file order. Order the queue by FEWEST expected stages
@@ -2061,6 +2287,7 @@ export async function runAuto(
             .filter(([, present]) => present)
             .map(([signal]) => `stream_b:${signal}`)
           : [],
+        minPromptId: effectiveMinPromptId,
       }),
       prepare: preparePromptEnhancementForRunAuto,
     };

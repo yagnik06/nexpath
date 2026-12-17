@@ -192,8 +192,18 @@ export async function preparePromptEnhancementWithSections(
           throw new Error('Enhancement aborted by signal');
         }
 
-        // 6. Query active memory facts for this project
-        const mapFacts = getActiveContextMemory(store, projectId);
+        // 6. Query active memory facts for this project and filter out stale/foreign-session
+        //    pattern alerts when not explicitly answering a prior-task summary/recall prompt.
+        const rawMapFacts = getActiveContextMemory(store, projectId);
+        const allowCrossTaskRecall = options?.allowCrossTaskRecall === true;
+        const boundaryAtMs = allowCrossTaskRecall ? undefined : context?.taskBoundaryAtMs;
+        const filterCrossTaskAlert = (fact: (typeof rawMapFacts)[number]): boolean => {
+          if (allowCrossTaskRecall || fact.kind !== 'pattern_alert') return true;
+          if (sessionId && fact.session_id && fact.session_id !== sessionId) return false;
+          if (boundaryAtMs !== undefined && fact.updated_at < boundaryAtMs) return false;
+          return true;
+        };
+        const mapFacts = rawMapFacts.filter(filterCrossTaskAlert);
         let candidateFacts = mapFacts;
         let meaningMatchedIds: ReadonlySet<number> | undefined;
 
@@ -222,7 +232,7 @@ export async function preparePromptEnhancementWithSections(
         // 8. 10-Line Budget Ranking & Deduplication
         const budgetResult = rankAndAllocateBudget(
           rawPrompt,
-          candidateFacts,
+          candidateFacts.filter(filterCrossTaskAlert),
           taskClassification.taskType,
           {
             context,
@@ -230,6 +240,7 @@ export async function preparePromptEnhancementWithSections(
             sessionId,
             maxTotalLines: 10,
             meaningMatchedIds,
+            allowCrossTaskRecall,
           }
         );
 

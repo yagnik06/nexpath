@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS prompts (
   project_root TEXT    NOT NULL,
   prompt_text  TEXT    NOT NULL,
   agent        TEXT,
+  session_id   TEXT,
   captured_at  INTEGER NOT NULL
 );
 
@@ -309,6 +310,7 @@ CREATE TABLE IF NOT EXISTS context_memory (
   superseded_by   INTEGER REFERENCES context_memory(id),
   active          INTEGER NOT NULL DEFAULT 1,
   evidence        TEXT,
+  session_id      TEXT,
   created_at      INTEGER NOT NULL,
   updated_at      INTEGER NOT NULL,
   UNIQUE(project_root, kind, key)
@@ -420,6 +422,11 @@ export function applyIncrementalMigrations(db: Database): void {
   // none read back as null, which is deliberately distinct from a computed-but-empty '[]'. Local store
   // only, never emitted in telemetry, and never read back into anything the agent receives.
   addIfMissing('pending_prompt_enhancements', 'emphasis_phrases_json', 'TEXT');
+
+  // Task-shift & per-chat isolation (2026-12-14): optional session scoping on prompt rows and
+  // Feature 1 turn-level memory alerts. Nullable for full backward compatibility.
+  addIfMissing('prompts', 'session_id', 'TEXT');
+  addIfMissing('context_memory', 'session_id', 'TEXT');
 }
 
 /**
@@ -438,6 +445,10 @@ export function runMigrations(db: Database): void {
       console.log(`  ✓ ${table}.${column} (already present)`);
     }
   };
+
+  // Task-shift & per-chat isolation (2026-12-14).
+  addIfMissing('prompts', 'session_id', 'TEXT');
+  addIfMissing('context_memory', 'session_id', 'TEXT');
 
   // v0.1.1 — Phase B
   addIfMissing('projects', 'detected_language',      'TEXT');

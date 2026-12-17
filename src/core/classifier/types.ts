@@ -158,6 +158,12 @@ export interface SessionState {
    * mode is first seen. Optional for backward compatibility with existing persisted state.
    */
   currentAgentMode?: string;
+  /** Desktop/host chat session id when isolated per chat tab (`chat_session_states`). */
+  hostSessionId?: string;
+  /** SQLite `prompts.id` where the current task started; pre-boundary prompts stay excluded from task grounding. */
+  taskBoundaryPromptId?: number;
+  /** Unix ms timestamp when the current task started; scopes ephemeral turn-level Feature 1 alerts. */
+  taskBoundaryAtMs?: number;
 }
 
 // ── User nature / mood / depth (item 9) ───────────────────────────────────────

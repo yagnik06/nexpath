@@ -14,6 +14,8 @@ export type InsertParams = {
    * reads and `captured_at`-based reasoning see true time, not import time.
    */
   capturedAt?: number;
+  /** Optional session id (e.g. Desktop host session or Nexpath session) for session-level lineage. */
+  sessionId?: string;
 };
 
 export type PromptStats = {
@@ -27,15 +29,18 @@ export type PromptStats = {
   }>;
 };
 
-/** Insert a prompt, applying secret redaction and enforcing the per-project FIFO cap. */
-export function insertPrompt(store: Store, params: InsertParams): void {
-  const { projectRoot, promptText, agent, capturedAt } = params;
+/** Insert a prompt, applying secret redaction and enforcing the per-project FIFO cap. Returns row id. */
+export function insertPrompt(store: Store, params: InsertParams): number {
+  const { projectRoot, promptText, agent, capturedAt, sessionId } = params;
   const text = redactSecrets(promptText);
 
   store.db.run(
-    'INSERT INTO prompts (project_root, prompt_text, agent, captured_at) VALUES (?, ?, ?, ?)',
-    [projectRoot, text, agent ?? null, capturedAt ?? Date.now()]
+    'INSERT INTO prompts (project_root, prompt_text, agent, captured_at, session_id) VALUES (?, ?, ?, ?, ?)',
+    [projectRoot, text, agent ?? null, capturedAt ?? Date.now(), sessionId ?? null]
   );
+
+  const idRes = store.db.exec('SELECT last_insert_rowid()');
+  const insertedId = (idRes[0]?.values[0]?.[0] as number) ?? 0;
 
   // Enforce per-project cap (default 500, user-configurable)
   const maxRaw = getConfig(store.db, 'prompt_store_max_per_project');
@@ -56,6 +61,7 @@ export function insertPrompt(store: Store, params: InsertParams): void {
   }
 
   saveStore(store);
+  return insertedId;
 }
 
 export type BatchPromptRow = Omit<InsertParams, 'projectRoot'>;
@@ -146,12 +152,23 @@ export type RecentPrompt = {
   capturedAt:  number;
 };
 
-/** Return the most recent `limit` prompts for a project, newest first. */
-export function getRecentPrompts(store: Store, projectRoot: string, limit: number): RecentPrompt[] {
-  const res = store.db.exec(
-    'SELECT prompt_text, captured_at FROM prompts WHERE project_root = ? ORDER BY id DESC LIMIT ?',
-    [projectRoot, limit],
-  );
+/** Return the most recent `limit` prompts for a project, newest first (optionally bounded to id >= minPromptId). */
+export function getRecentPrompts(
+  store: Store,
+  projectRoot: string,
+  limit: number,
+  minPromptId?: number,
+): RecentPrompt[] {
+  const hasMinId = minPromptId !== undefined && minPromptId > 0;
+  const res = hasMinId
+    ? store.db.exec(
+        'SELECT prompt_text, captured_at FROM prompts WHERE project_root = ? AND id >= ? ORDER BY id DESC LIMIT ?',
+        [projectRoot, minPromptId, limit],
+      )
+    : store.db.exec(
+        'SELECT prompt_text, captured_at FROM prompts WHERE project_root = ? ORDER BY id DESC LIMIT ?',
+        [projectRoot, limit],
+      );
   return (res[0]?.values ?? []).map((row) => ({
     text:       row[0] as string,
     capturedAt: row[1] as number,
