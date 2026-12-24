@@ -482,6 +482,34 @@ export function detectDeterministicTaskShift(input: {
   return true;
 }
 
+const FOLLOWUP_OR_CONSTRAINT_LEAD_RE =
+  /^\s*(?:docs?\s+only|only\s+docs?|not\s+doing|i\s+told\s+you|no,?\s|yes,?\s|ok(?:ay)?\b|continue\b|proceed\b|go\s+ahead\b|same\s+thing\b|fix\s+that\b|do\s+it\b|then\s+how\b|why\b|what\s+about\b)/i;
+
+/**
+ * Guard against false-positive `task_continuity: "new_unrelated_task"` replies on short prompts,
+ * clarification/constraint follow-ups (e.g. "docs onlyy, i told you we are not doing devlopment..."),
+ * or thin 1-prompt histories that share meaningful vocabulary with the prior prompt.
+ */
+export function isShortOrFollowUpForLlmShift(
+  promptText: string,
+  recentTaskPrompts: readonly string[],
+): boolean {
+  if (FOLLOWUP_OR_CONSTRAINT_LEAD_RE.test(promptText)) {
+    return true;
+  }
+  const currentTokens = extractShiftTokens(promptText);
+  if (currentTokens.size < 4) {
+    return true;
+  }
+  if (recentTaskPrompts.length < 2) {
+    const prevTokens = extractShiftTokens(recentTaskPrompts.join(' '));
+    for (const token of currentTokens) {
+      if (prevTokens.has(token)) return true;
+    }
+  }
+  return false;
+}
+
 export function buildPromptEnhancementGroundingRefsV1(store: Store, projectRoot: string, signalKeys: readonly string[], minPromptId?: number): {
   rightGoodWorkStyleEnvRuntimeRefs: readonly string[];
   paramEventChannels: readonly string[];
@@ -1738,19 +1766,30 @@ export async function runAuto(
   logger.debug('sensitive_action_clearance_outcome', { outcome: microClearance.outcome() });
 
   // ── 2.95. Task-shift detection & session boundary isolation (Point 1 safeguard) ──
+  const hasPriorTaskPrompts = mgr.current.promptCount > 0;
+  const recentTaskTexts = mgr.current.promptHistory.map((p) => p.text);
   const isRecall = isSummaryOrRecallRequest(input.promptText);
-  const deterministicShift = !isRecall && detectDeterministicTaskShift({
+  const explicitShiftCue = !isRecall && hasPriorTaskPrompts && hasExplicitTaskShiftCue(input.promptText);
+  const deterministicShift = !isRecall && hasPriorTaskPrompts && detectDeterministicTaskShift({
     promptText: input.promptText,
-    recentTaskPrompts: mgr.current.promptHistory.map((p) => p.text),
+    recentTaskPrompts: recentTaskTexts,
     activeFilePath: options?.host?.feature1Context?.activeFilePath,
     recentModifiedFiles: options?.host?.feature1Context?.recentModifiedFiles,
   });
+  const blockedAsShortOrFollowUp = !explicitShiftCue && isShortOrFollowUpForLlmShift(input.promptText, recentTaskTexts);
+  const acceptedLlmShift = !isRecall && hasPriorTaskPrompts && stageResult.taskShifted && !blockedAsShortOrFollowUp;
+  if (!isRecall && stageResult.taskShifted && !acceptedLlmShift) {
+    logger.info('task_shift_suppressed', {
+      promptCountBefore: mgr.current.promptCount,
+      reason: !hasPriorTaskPrompts ? 'prompt_count_zero' : 'short_or_follow_up',
+    });
+  }
   let staleQueueRankDiscarded = false;
-  const didTaskShift = !isRecall && (stageResult.taskShifted || deterministicShift);
+  const didTaskShift = !isRecall && hasPriorTaskPrompts && (acceptedLlmShift || deterministicShift);
   if (didTaskShift) {
     logger.info('task_shift_detected', {
       promptCountBefore: mgr.current.promptCount,
-      llmShifted: stageResult.taskShifted,
+      llmShifted: acceptedLlmShift,
       deterministicShift,
       fromStage: prevStage,
     });
@@ -2122,15 +2161,16 @@ export async function runAuto(
 
   // ── 6.6. Post-advisory cooldown — suppress rapid back-to-back advisories ─────
   const lastAdvisory = mgr.current.lastAdvisoryPromptIndex ?? -1;
-  if (lastAdvisory >= 0 && mgr.current.promptCount - lastAdvisory < freqConfig.postAdvisoryCooldown) {
+  const cooldownCount = mgr.cooldownPromptCount;
+  if (lastAdvisory >= 0 && cooldownCount - lastAdvisory < freqConfig.postAdvisoryCooldown) {
     // F4: inside the post-advisory cooldown window
     await prepareSequenceShapedPeFallback('blocked_by_post_advisory_cooldown');
     writeTelemetry(input.projectRoot, 'advisory_cooldown_blocked', {
-      promptCount:       mgr.current.promptCount,
+      promptCount:       cooldownCount,
       lastAdvisoryAt:    lastAdvisory,
-      cooldownRemaining: freqConfig.postAdvisoryCooldown - (mgr.current.promptCount - lastAdvisory),
+      cooldownRemaining: freqConfig.postAdvisoryCooldown - (cooldownCount - lastAdvisory),
     }, store);
-    logger.info('pipeline_outcome', { outcome: 'no_action', reason: 'post_advisory_cooldown', promptsSinceLast: mgr.current.promptCount - lastAdvisory });
+    logger.info('pipeline_outcome', { outcome: 'no_action', reason: 'post_advisory_cooldown', promptsSinceLast: cooldownCount - lastAdvisory });
     return { outcome: 'no_action' };
   }
 
@@ -2255,7 +2295,7 @@ export async function runAuto(
   const pePopupCooldownActive = freqConfig.countBudgetOnShow
     && isPromptEnhancementPopupCooldownActiveV1(
       mgr.current.lastPromptEnhancementPromptIndex ?? -1,
-      mgr.current.promptCount,
+      mgr.cooldownPromptCount,
       resolvePromptEnhancementPopupCooldownV1(store, input.projectRoot),
     );
   let preparation: AutoPromptEnhancementPreparationResult | undefined;

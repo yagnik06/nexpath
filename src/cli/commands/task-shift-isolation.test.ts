@@ -22,6 +22,7 @@ import {
 import {
   runAuto,
   detectDeterministicTaskShift,
+  isShortOrFollowUpForLlmShift,
   isSummaryOrRecallRequest,
   buildPromptEnhancementGroundingRefsV1,
 } from './auto.js';
@@ -773,5 +774,110 @@ describe('Task-Shift & Cross-Task Isolation (TS-U01 .. TS-U12 + regressions)', (
       if (prevKey !== undefined) process.env.OPENAI_API_KEY = prevKey;
       if (prevNexpathToken !== undefined) process.env.NEXPATH_AUTH_TOKEN = prevNexpathToken;
     }
+  });
+
+  it('CD-1: resetTaskBoundary preserves cooldownPromptCount and cooldown indexes across task shifts', async () => {
+    const store = await makeStore();
+    const root = '/tmp/nexpath-ts-cooldown';
+    upsertProject(store, { projectRoot: root, name: 'cooldown-iso' });
+    setConfig(store, 'auto_history_import', 'off');
+
+    const mgr = SessionStateManager.load(store, root, Date.now(), { hostSessionId: 'chat-cd', endPreviousSession: false });
+    const fakeCls = { stage: 'prd' as const, confidence: 0.9, tier: 3 as const, allScores: { prd: 0.9 } };
+    mgr.processPrompt(store, 'Build billing webhook verifier', fakeCls, Date.now(), 0.7);
+    mgr.processPrompt(store, 'Review webhook retry logic', fakeCls, Date.now(), 0.7);
+    mgr.markAdvisoryFired(store);
+    mgr.markPromptEnhancementPopupShown(store);
+
+    expect(mgr.current.promptCount).toBe(2);
+    expect(mgr.cooldownPromptCount).toBe(2);
+    expect(mgr.current.lastAdvisoryPromptIndex).toBe(2);
+    expect(mgr.current.lastPromptEnhancementPromptIndex).toBe(2);
+
+    // Genuine task shift resets task-scoped promptCount but must NOT wipe cooldown state.
+    mgr.resetTaskBoundary(store, 3, Date.now());
+    expect(mgr.current.promptCount).toBe(0);
+    expect(mgr.cooldownPromptCount).toBe(2);
+    expect(mgr.current.lastAdvisoryPromptIndex).toBe(2);
+    expect(mgr.current.lastPromptEnhancementPromptIndex).toBe(2);
+
+    // Next Task 2 prompt advances both counters so cooldown gap is 1 (still inside cooldown 3).
+    mgr.processPrompt(store, 'Build dark mode theme toggle UI', fakeCls, Date.now(), 0.7);
+    expect(mgr.current.promptCount).toBe(1);
+    expect(mgr.cooldownPromptCount).toBe(3);
+    expect(mgr.cooldownPromptCount - (mgr.current.lastPromptEnhancementPromptIndex ?? -1)).toBe(1);
+  });
+
+  it('CD-2: suppresses task_shift_detected when earlier_topic is none, promptCountBefore is 0, or LLM shift hits short/follow-up prompt', async () => {
+    // Parser defense-in-depth: earlier_topic === "none" must never report taskShifted=true.
+    const noEarlier = parseStageClassifierReply(makeReply({
+      earlier_topic: 'none',
+      current_topic: 'spec review',
+      task_continuity: 'new_unrelated_task',
+    }));
+    expect(noEarlier.taskShifted).toBe(false);
+
+    // Real #84-style follow-up and short turns must be rejected as LLM shift false-positives.
+    expect(isShortOrFollowUpForLlmShift(
+      'docs onlyy, i told you we are not doing devlopment of it, i told you when we do the devlopment',
+      ['okay now all files related to part 1 is done, ready to work on part 2'],
+    )).toBe(true);
+    expect(isShortOrFollowUpForLlmShift('hey', ['something earlier'])).toBe(true);
+    expect(isShortOrFollowUpForLlmShift('season resume', ['previous prompt text'])).toBe(true);
+    expect(isShortOrFollowUpForLlmShift(
+      'Build CSV export streaming pipeline for analytics dashboard reports',
+      ['Implement Stripe webhook signature verification', 'Add unit tests for Stripe webhook retries'],
+    )).toBe(false);
+
+    // runAuto at promptCountBefore === 0 must ignore llmShifted: true and NOT clear prompt_facts.
+    const store = await makeStore();
+    const root = '/tmp/nexpath-ts-zero-shift';
+    upsertProject(store, { projectRoot: root, name: 'zero-shift' });
+    setConfig(store, 'auto_history_import', 'off');
+    setPromptDerivedFacts(store, root, [{ key: 'env', value: 'staging', confidence: 0.9 }], Date.now(), 0);
+
+    const alwaysShiftClient = {
+      chat: {
+        completions: {
+          create: async () => ({
+            choices: [{
+              message: {
+                content: makeReply({
+                  earlier_topic: 'prior topic',
+                  current_topic: 'brand new topic',
+                  task_continuity: 'new_unrelated_task',
+                }),
+              },
+            }],
+          }),
+        },
+      },
+    } as unknown as OpenAI;
+
+    await runAuto(
+      { projectRoot: root, promptText: 'Start reviewing payment webhook retry behavior in billing module', agent: 'claude' },
+      store,
+      alwaysShiftClient,
+      undefined,
+      { host: { feature1SessionId: 'chat-zero', onShownPromptEnhancement: () => {} } },
+    );
+
+    const afterFirst = SessionStateManager.load(store, root, Date.now(), { hostSessionId: 'chat-zero', endPreviousSession: false });
+    expect(afterFirst.current.promptCount).toBe(1);
+    expect(getPromptDerivedFacts(store, root)?.facts.length).toBe(1);
+
+    // Second turn is a #84-style follow-up -> LLM shift must be suppressed, promptCount advances to 2.
+    await runAuto(
+      { projectRoot: root, promptText: 'docs onlyy, i told you we are not doing devlopment of it yet', agent: 'claude' },
+      store,
+      alwaysShiftClient,
+      undefined,
+      { host: { feature1SessionId: 'chat-zero', onShownPromptEnhancement: () => {} } },
+    );
+
+    const afterFollowUp = SessionStateManager.load(store, root, Date.now(), { hostSessionId: 'chat-zero', endPreviousSession: false });
+    expect(afterFollowUp.current.promptCount).toBe(2);
+    expect(afterFollowUp.cooldownPromptCount).toBe(2);
+    expect(getPromptDerivedFacts(store, root)?.facts.length).toBe(1);
   });
 });

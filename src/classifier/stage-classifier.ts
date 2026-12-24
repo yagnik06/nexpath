@@ -209,8 +209,9 @@ const INTENT_MENU_BLOCK = [
 const TASK_CONTINUITY_BLOCK = [
   'TASK CONTINUITY CHECK (evaluate BEFORE stage and signals):',
   'Compare the LAST prompt (`[N]`) against the EARLIER prompts (`[1]..[N-1]`) in the user message:',
-  '- Set "task_continuity": "new_unrelated_task" when earlier prompts worked on one feature, module, or domain (e.g. payment webhook handling, authentication tokens, or schema migrations) and the LAST prompt clearly shifts to a different unrelated feature, module, or domain (e.g. UI theme styling, CSV export streaming, or search indexing), OR explicitly states the prior task is complete and starts a new task.',
-  '- Set "task_continuity": "same_task" when the LAST prompt continues, debugs, adds tests for, refactors, fixes CI/build/config for (e.g. fixing a failing Vitest/workflow check before merging), reviews, documents, or deploys the SAME feature/module/domain, is a short follow-up ("ok", "continue"), or explicitly asks to summarize, recap, or revisit the earlier task itself (e.g. "summarize what we built in Task 1").',
+  '- If there is ONLY 1 prompt (`N === 1`, no earlier prompts `[1]..[N-1]`), ALWAYS set "earlier_topic": "none" and "task_continuity": "same_task". A first prompt has no earlier task to shift away from.',
+  '- Set "task_continuity": "new_unrelated_task" ONLY when earlier prompts (`[1]..[N-1]`) clearly worked on one concrete feature, module, or domain (e.g. payment webhook handling, authentication tokens, or schema migrations) and the LAST prompt clearly shifts to a genuinely different unrelated feature, module, or domain (e.g. UI theme styling, CSV export streaming, or search indexing), OR explicitly states the prior task is complete and starts a new task.',
+  '- Set "task_continuity": "same_task" when the LAST prompt continues, debugs, adds tests for, refactors, fixes CI/build/config for (e.g. fixing a failing Vitest/workflow check before merging), reviews, documents, or deploys the SAME feature/module/domain, is a short follow-up/clarification/constraint ("ok", "continue", "docs only", "not doing dev yet", "I told you...", "show demo", casual/Hinglish/Gujlish follow-ups), or explicitly asks to summarize, recap, or revisit the earlier task itself (e.g. "summarize what we built in Task 1"). When uncertain, choose "same_task".',
 ].join('\n');
 
 /**
@@ -500,7 +501,10 @@ export function parseStageClassifierReply(raw: string, minConfidence = STAGE2_LL
     ? p.sensitive_action_reason
     : undefined;
   // Softly parsed: older or partial replies omit task_continuity and default safely to same_task.
-  const taskShifted = p.task_continuity === 'new_unrelated_task';
+  // Also reject new_unrelated_task when the model itself reports no earlier topic ("none"/"n/a").
+  const earlierTopicRaw = typeof p.earlier_topic === 'string' ? p.earlier_topic.trim().toLowerCase() : '';
+  const noEarlierTopic = earlierTopicRaw === 'none' || earlierTopicRaw === 'n/a' || earlierTopicRaw === 'na';
+  const taskShifted = p.task_continuity === 'new_unrelated_task' && !noEarlierTopic;
 
   return {
     stage,

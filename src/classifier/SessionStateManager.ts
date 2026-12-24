@@ -102,6 +102,7 @@ function newSession(projectRoot: string, now: number, hostSessionId?: string): S
     lastInjectedPrompt:           null,
     lastAdvisoryPromptIndex:      -1,
     lastPromptEnhancementPromptIndex: -1,
+    cooldownPromptCount:          0,
     advisoryCount:                0,
     shownAdvisoryKeys:            [],
     shownPopupCount:              0,
@@ -123,6 +124,11 @@ export class SessionStateManager {
 
   get current(): Readonly<SessionState> {
     return this.state;
+  }
+
+  /** Monotonic prompt counter across task-boundary resets (used by cooldown gates). */
+  get cooldownPromptCount(): number {
+    return this.state.cooldownPromptCount ?? this.state.promptCount;
   }
 
   /**
@@ -373,6 +379,7 @@ export class SessionStateManager {
     }
 
     // ── Advance counter ───────────────────────────────────────────────────────
+    s.cooldownPromptCount = (s.cooldownPromptCount ?? s.promptCount) + 1;
     s.promptCount   += 1;
     s.lastPromptAt   = now;
 
@@ -423,6 +430,9 @@ export class SessionStateManager {
     const preservedSessionId = s.sessionId;
     const preservedHostSessionId = s.hostSessionId;
     const preservedStartedAt = s.startedAt;
+    const preservedCooldownCount = s.cooldownPromptCount ?? s.promptCount;
+    const preservedLastAdvisoryIndex = s.lastAdvisoryPromptIndex ?? -1;
+    const preservedLastPeIndex = s.lastPromptEnhancementPromptIndex ?? -1;
 
     const fresh = newSession(s.projectRoot, now, preservedHostSessionId);
     Object.assign(s, fresh, {
@@ -432,6 +442,9 @@ export class SessionStateManager {
       mood: preservedMood,
       detectedLanguage: preservedLanguage,
       currentAgentMode: preservedAgentMode,
+      cooldownPromptCount: preservedCooldownCount,
+      lastAdvisoryPromptIndex: preservedLastAdvisoryIndex,
+      lastPromptEnhancementPromptIndex: preservedLastPeIndex,
       ...(boundaryPromptId > 0 ? { taskBoundaryPromptId: boundaryPromptId } : {}),
       taskBoundaryAtMs: now,
     });
@@ -463,7 +476,7 @@ export class SessionStateManager {
    * post-advisory cooldown gate in auto.ts suppresses rapid-fire follow-up advisories.
    */
   markAdvisoryFired(store: Store): void {
-    this.state.lastAdvisoryPromptIndex = this.state.promptCount;
+    this.state.lastAdvisoryPromptIndex = this.cooldownPromptCount;
     this.state.advisoryCount = (this.state.advisoryCount ?? 0) + 1;
     saveState(store, this.state);
   }
@@ -474,7 +487,7 @@ export class SessionStateManager {
    * prompts. Continuation items (MPS-2) do NOT call this — they are not new popups.
    */
   markPromptEnhancementPopupShown(store: Store): void {
-    this.state.lastPromptEnhancementPromptIndex = this.state.promptCount;
+    this.state.lastPromptEnhancementPromptIndex = this.cooldownPromptCount;
     saveState(store, this.state);
   }
 
