@@ -452,5 +452,47 @@ describe('Phase 2 Ingestion Layer — Detailed Test Plan Execution', () => {
       );
       expect(paymentFact?.staleness).toBe('code_changed_since');
     });
+
+    it('skips fake PE demo mockups, quoted PE popups, TUI borders, and transient CLI errors', () => {
+      const demoFacts = extractFacts({
+        projectRoot,
+        prompt: 'then how pe lookes , can you saw me the demo',
+        assistantResponse: [
+          '◆ NEXPATH CLI · Prompt enhancement',
+          '────────────────────────────────────',
+          'My original request (verbatim):',
+          'add a retry loop to payment checkout',
+          'Context and constraints:',
+          '• Payment retries must NEVER exceed 3 attempts with exponential backoff.',
+          'Project facts:',
+          '• Active file: src/services/payment.ts',
+          'Risk, safety and confirmation:',
+          '• Payment webhook previously crashed with ECONNRESET on unhandled socket timeout.',
+        ].join('\n'),
+      });
+      expect(demoFacts).toEqual([]);
+
+      const tuiFacts = extractFacts({
+        projectRoot,
+        prompt: 'check status',
+        assistantResponse: [
+          '┃ Project facts: ┃ - The project has a locked decision in docs.',
+          '█ █ Still locked: 1=A, 2=B',
+          '1 thought Error: Free usage limit reached.',
+          'Model deepseek-v4-pro has been deprecated.',
+          'Context and constraints: Never skip this rule.',
+        ].join('\n'),
+      });
+      expect(tuiFacts).toEqual([]);
+    });
+
+    it('keeps extracting real locked decisions from normal assistant replies', () => {
+      const realFacts = extractFacts({
+        projectRoot,
+        prompt: 'review retry logic',
+        assistantResponse: 'Payment retries must NEVER exceed 3 attempts in src/payment.ts.',
+      });
+      expect(realFacts.some((f) => f.kind === 'rule' && f.locked && f.content.includes('Payment retries must NEVER exceed 3 attempts'))).toBe(true);
+    });
   });
 });
