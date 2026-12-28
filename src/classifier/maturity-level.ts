@@ -25,6 +25,7 @@ import type { RightGoodProfile } from './right-good-aggregator.js';
 import type { Store } from '../store/db.js';
 import { SCHEMA_VERSION } from '../store/schema.js';
 import {
+  COLD_START_LEVEL,
   getUserDepthLevel,
   listUserDepthLevels,
   upsertUserDepthLevel,
@@ -33,8 +34,7 @@ import {
 
 export type MaturityLevel = 1 | 2 | 3 | 4 | 5;
 
-/** Cold-start default for a first-ever project with no seed. */
-export const COLD_START_LEVEL: MaturityLevel = 2;
+export { COLD_START_LEVEL };
 
 /** Consecutive above-level detections before a +1 graduation (months-scale; tunable). */
 export const GRADUATION_STABILITY = 3;

@@ -29,6 +29,7 @@ import { initAction } from './commands/init.js';
 import { envAction } from './commands/env.js';
 import { registerAutoCommand } from './commands/auto.js';
 import { registerStopCommand } from './commands/stop.js';
+import { registerWorkflowCommand } from './commands/workflow.js';
 import { registerRecordSignalCommand } from './commands/record-signal.js';
 import { registerSubmitExpiryConsumeCommand } from './commands/submit-expiry-consumer.js';
 import { registerSubmitPopupSuperviseCommand } from './commands/submit-popup-supervisor.js';
@@ -97,6 +98,7 @@ export function createProgram(): Command {
     .version(NEXPATH_VERSION);
 
   // ── Lifecycle commands ────────────────────────────────────────────────────────
+  registerWorkflowCommand(program);
 
   program
     .command('install')

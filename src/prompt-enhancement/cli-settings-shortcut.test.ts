@@ -123,6 +123,22 @@ describe('PE popup Ctrl+T — the root menu', () => {
   });
 });
 
+describe('Ctrl+T workflow strictness slider', () => {
+  it('marks the preview independently from the saved level, with or without color', () => {
+    const state = {
+      ...buildPromptEnhancementSettingsStateV1('optimum', 'founder'),
+      view: 'level' as const, focusIndex: 3, level: 2 as const,
+    };
+    const plain = renderPromptEnhancementSettingsFrameV1(state, ROLES);
+    const colored = renderPromptEnhancementSettingsFrameV1(state, ROLES, { colorize: true });
+    expect(plain).toMatch(/Level +1 +2 +3 +\[●4\] +5/);
+    expect(plain).toContain('Saved: Level 2');
+    expect(colored).toContain(`${ESC}[1;30;106m[●4]${ESC}[0m`);
+    expect(colored.replace(/\x1b\[[\d;]*m/g, '')).toBe(plain);
+    expect(renderPromptEnhancementSettingsFrameV1({ ...state, focusIndex: 1 }, ROLES)).not.toContain('Saved:');
+  });
+});
+
 describe('PE popup Ctrl+T — the two lists', () => {
   it('a list opens focused on the stored value, and marks it', async () => {
     const { control } = fakeControl({ frequency: 'major_only', role: 'indie_hacker' });

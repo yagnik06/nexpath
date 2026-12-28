@@ -20,6 +20,7 @@ import { shouldFireStage2 } from '../../classifier/Stage2Trigger.js';
 import { generatePinchLabel } from '../../decision-session/PinchGenerator.js';
 import { pinchSignalTypeForFlag } from '../../decision-session/content-template-source.js';
 import { isInjectedPromptEcho } from '../../decision-session/whydesc-delivery.js';
+import { isWorkflowOrchestrationEcho } from '../../workflow-orchestration/state.js';
 import { selectionRegister } from '../../decision-session/selection-registry.js';
 import { resolvePinchFields } from '../../decision-session/signal-pinch-fields.js';
 import type { Stage } from '../../classifier/types.js';
@@ -1353,6 +1354,7 @@ export async function runAuto(
   // ── -0.5. Record active usage — one heartbeat per genuine user prompt,
   //          accumulated globally (feeds the feedback popup cadence). Runs after
   //          the advisory-injected guard so synthetic prompts do not count.
+  if (isWorkflowOrchestrationEcho(input.projectRoot, input.promptText)) return { outcome: 'no_action' };
   recordActivity(store);
 
   // ── 0.0. Implicit project registration (Issue 6) ─────────────────────────────

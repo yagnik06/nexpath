@@ -3,12 +3,8 @@
  * resolver. Bridges a signalType to a source-cascade `RecordCandidateLookup` that the
  * content-template engine (`resolveRecord` / `composeAdvisory`) walks.
  *
- * Only the `shipped` tier is populated today (144 shipped preset records — the
- * executable count; the pre-build gate over the registry is the authority). The
- * `uploaded` / `autogen` / `default` tiers return undefined — per-user and
- * closest-default records are later phases (upload / auto-gen). When no shipped
- * record exists for a signalType, every tier is undefined → the engine resolves
- * `null`. The static content layer no longer exists, so an unmapped signalType would
+ * Advisory presets, the dedicated USER_WORKFLOW default, and stored records
+ * share this source lookup. The static content layer no longer exists, so an unmapped signalType would
  * surface an advisory with no options; `recordSignalTypeForFlag` therefore resolves
  * every fireable signal to an existing record (see `SIGNAL_RECORD_ALIASES`).
  */
@@ -21,10 +17,21 @@ import { sanitizePromptDerivedValue } from './content-template-grounding.js';
 import { retainsTopicAnchor } from './content-anchor.js';
 import { getContentTemplate } from '../store/content-templates.js';
 import type { Store } from '../store/db.js';
+import { SCHEMA_VERSION } from '../store/schema.js';
+import { defaultWorkflow, USER_WORKFLOW } from '../store/workflow-topics.js';
+
+const SHIPPED_WORKFLOW: ContentTemplateRecord = {
+  signalType: USER_WORKFLOW,
+  source: 'shipped',
+  schemaVersion: SCHEMA_VERSION,
+  sections: defaultWorkflow(),
+  levelForms: {},
+  slots: [],
+};
 
 /** signalType → shipped content-template record (O(1) index over the shipped presets). */
 const SHIPPED_BY_SIGNAL: ReadonlyMap<string, ContentTemplateRecord> = new Map(
-  SHIPPED_CONTENT_TEMPLATES.map((r) => [r.signalType, r]),
+  [...SHIPPED_CONTENT_TEMPLATES, SHIPPED_WORKFLOW].map((r) => [r.signalType, r]),
 );
 
 /** True when a shipped content-template record exists for the signalType. */
@@ -136,11 +143,21 @@ function overlayAutogenOnPreset(autogen: ContentTemplateRecord, preset: ContentT
 export function autogenAwareLookup(store: Store, projectRoot: string, signalType: string): RecordCandidateLookup {
   const preset = SHIPPED_BY_SIGNAL.get(signalType);
   return (source) => {
+    if (source === 'uploaded') {
+      const stored = getContentTemplate(store.db, projectRoot, signalType, 'uploaded')?.record;
+      if (!validateContentTemplateRecord(stored).ok) return undefined;
+      const record = stored as ContentTemplateRecord;
+      return record.signalType === signalType && record.source === source ? record : undefined;
+    }
     if (source === 'autogen') {
       if (!preset) return undefined;
       const stored = getContentTemplate(store.db, projectRoot, signalType, 'autogen')?.record;
       if (stored === undefined || stored === null) return undefined;
       if (!validateContentTemplateRecord(stored).ok) return undefined; // read-side schema gate
+      if (signalType === USER_WORKFLOW) {
+        const record = stored as ContentTemplateRecord;
+        return record.signalType === signalType && record.source === source ? record : undefined;
+      }
       return overlayAutogenOnPreset(stored as ContentTemplateRecord, preset);
     }
     if (source === 'shipped') return preset;

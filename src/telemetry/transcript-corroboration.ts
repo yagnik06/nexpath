@@ -164,7 +164,7 @@ function timestampOf(entry: unknown): number | null {
  * `fromLine` are counted but not parsed (incremental resume); malformed lines
  * are skipped defensively and never abort the scan.
  */
-export function scanTranscriptEvidence(raw: string, fromLine = 0): TranscriptScanResult {
+export function scanTranscriptEvidence(raw: string, fromLine = 0, includeFileReview = false): TranscriptScanResult {
   const lines = raw.split('\n');
   // A trailing newline yields one empty final element — not a transcript line.
   if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
@@ -185,6 +185,9 @@ export function scanTranscriptEvidence(raw: string, fromLine = 0): TranscriptSca
     if (tools.length === 0) continue;
     const ts = timestampOf(entry);
     for (const tool of tools) {
+      if (includeFileReview && (tool.name === 'Read' || FILE_WRITE_TOOLS.has(tool.name)) && tool.filePath) {
+        evidence.push({ signalKey: 'file_review', line: i, ts });
+      }
       for (const rule of EVIDENCE_RULES) {
         if (rule.matches(tool)) {
           evidence.push({ signalKey: rule.signalKey, line: i, ts });
@@ -215,7 +218,7 @@ export interface TranscriptReadResult {
  * SHRANK at the same path (replaced) yields no evidence and resets the offset
  * to the new end — unattributable content is never credited.
  */
-export function readTranscriptEvidence(path: string, fromOffset = 0): TranscriptReadResult {
+export function readTranscriptEvidence(path: string, fromOffset = 0, includeFileReview = false): TranscriptReadResult {
   let fd: number | undefined;
   try {
     fd = openSync(path, 'r');
@@ -227,7 +230,7 @@ export function readTranscriptEvidence(path: string, fromOffset = 0): Transcript
     const lastNewline = buf.subarray(0, read).lastIndexOf(0x0a);
     if (lastNewline === -1) return { evidence: [], nextOffset: fromOffset };
     const chunk = buf.subarray(0, lastNewline + 1).toString('utf8');
-    return { evidence: scanTranscriptEvidence(chunk).evidence, nextOffset: fromOffset + lastNewline + 1 };
+    return { evidence: scanTranscriptEvidence(chunk, 0, includeFileReview).evidence, nextOffset: fromOffset + lastNewline + 1 };
   } catch {
     return { evidence: [], nextOffset: fromOffset };
   } finally {

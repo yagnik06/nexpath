@@ -1914,6 +1914,8 @@ function createPromptEnhancementCliPopupInteractionV1(
         control: settingsControl,
         readKey,
         paint: paintChooser,
+        rows: () => output.rows ?? 24,
+        bracketedPaste: (enabled) => { output.write(enabled ? '\u001b[?2004h' : '\u001b[?2004l'); },
         colorize: true,
       });
     } catch {

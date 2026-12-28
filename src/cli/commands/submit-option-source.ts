@@ -48,7 +48,7 @@ import {
   getPendingPromptEnhancement,
   markPromptEnhancementShown,
 } from '../../store/pending-prompt-enhancements.js';
-import { getUserDepthLevel } from '../../store/user-depth-level.js';
+import { effectiveWorkflowLevel, getUserDepthLevel } from '../../store/user-depth-level.js';
 import { selectionRegister, resolveContentSource } from '../../decision-session/selection-registry.js';
 import {
   autogenAwareLookup,
@@ -194,7 +194,7 @@ export function createDeterministicSubmitOptionSource(
       const baseLookup = lookupFn(deps.store as never, deps.projectRoot, signalType);
       const lookup = activePin ? applyPinToLookup(baseLookup, activePin.pin) : baseLookup;
 
-      const baseLevel = (getLevel(deps.store as never, deps.projectRoot)?.currentLevel ?? 2) as MaturityLevel;
+      const baseLevel = effectiveWorkflowLevel(getLevel(deps.store as never, deps.projectRoot));
       resolvedLevel = activePin ? applyPinToLevel(baseLevel, activePin.pin) : baseLevel;
 
       const register = selectionRegister(deps.nature as never);

@@ -66,6 +66,10 @@ import { evaluatePromptEnhancementFutureSequenceRuntimeGateV1 } from '../../prom
 import { PROMPT_ENHANCEMENT_CONTRACT_VERSION, type PromptEnhancementFutureSequenceRuntimeEventV1 } from '../../prompt-enhancement/contracts.js';
 import { resolveOpenAIKey, getKeySource } from '../../config/ApiKeyResolver.js';
 import { buildPromptEnhancementSettingsControlV1 } from '../shared/pe-settings-control.js';
+import { effectiveWorkflowLevel, getUserDepthLevel } from '../../store/user-depth-level.js';
+import { observeWorkflowTurn } from '../../decision-session/workflow-learner.js';
+import { maybeShowLearnedCard } from '../shared/workflow-learned-card.js';
+import { runWorkflowOrchestrationAtStop } from '../../workflow-orchestration/stop-delivery.js';
 
 /**
  * nexpath stop — Claude Code Stop hook handler.
@@ -91,6 +95,7 @@ export interface StopPayload {
   hook_event_name:         string;
   stop_hook_active:        boolean;
   last_assistant_message?: string;
+  transcript_path?:        string;
 }
 
 export type StopOutcome =
@@ -505,6 +510,7 @@ export async function runStop(
   openai?:       OpenAI,
   feedbackDeps?: FeedbackDeps,
   peLaunch?:     PromptEnhancementStopLaunchFn,
+  workflowLaunch?: typeof runWorkflowOrchestrationAtStop,
 ): Promise<StopOutcome> {
   // Desktop session isolation guard: completely bypass CLI stop hook when Desktop App is running
   if (process.env.NEXPATH_DESKTOP_SESSION === '1') {
@@ -570,7 +576,8 @@ export async function runStop(
   // 1.3. Feedback popup — when due, show it in place of the advisory this turn.
   //      A rating is sent; either outcome resets the cadence. Skipped (without
   //      consuming the cadence) when no renderer is available.
-  if (isFeedbackEligible(store)) {
+  const feedbackDue = isFeedbackEligible(store);
+  if (feedbackDue) {
     const fbRender = feedbackDeps ? feedbackDeps.render : createFeedbackRenderFn();
     // The two rating envelopes describe ONE click, so they take one timestamp
     // rather than each calling `Date.now()` — a millisecond apart is enough to
@@ -630,8 +637,9 @@ export async function runStop(
   //      direct TTY, spawns a GUI terminal; a fully headless session has no host and falls through.
   //      Store-lock handling lives in the launcher: the in-process popup holds the lock (matching
   //      the advisory), while the spawned path releases it so the child process can reach the DB.
+  const pendingPe = peLaunch || workflowLaunch
+    ? getPendingPromptEnhancement(store, payload.cwd, mgr.current.sessionId) : null;
   if (peLaunch) {
-    const pendingPe = getPendingPromptEnhancement(store, payload.cwd, mgr.current.sessionId);
     if (pendingPe) {
       let decision: PromptEnhancementStopDecision;
       // Popup cooldown: after a PE / MPS-1 popup is shown, suppress NEW ones for
@@ -750,6 +758,34 @@ export async function runStop(
     });
     logger.debug('stop_no_pending', { cwd: payload.cwd });
     writeTelemetry(payload.cwd, 'stop_no_pending', undefined, store);
+    if (!feedbackDue && !pendingPe && mgr.current.promptCount > 0) {
+      try {
+        const sessionId = payload.session_id ?? mgr.current.sessionId;
+        const promptIndex = mgr.current.promptCount;
+        if (effectiveWorkflowLevel(getUserDepthLevel(store, payload.cwd)) > 1) {
+          observeWorkflowTurn(store, {
+            root: payload.cwd, sessionId, promptIndex, startedAt: mgr.current.startedAt,
+            transcriptPath: payload.transcript_path, assistantMessage: payload.last_assistant_message,
+          });
+          if (await maybeShowLearnedCard(store, payload.cwd, sessionId)) return { outcome: 'no_pending' };
+        }
+      } catch {
+        // Local learning is best-effort and never changes the Stop result.
+      }
+      if (workflowLaunch) {
+        try {
+          const basePrompt = await workflowLaunch(store, {
+            projectRoot: payload.cwd,
+            sessionId: payload.session_id ?? mgr.current.sessionId,
+            promptIndex: mgr.current.promptCount,
+            goal: mgr.current.promptHistory.at(-1)?.text ?? '',
+          });
+          if (basePrompt) return { outcome: 'blocked', reason: basePrompt };
+        } catch {
+          // Workflow guidance must fail open without changing the existing Stop flow.
+        }
+      }
+    }
     return { outcome: 'no_pending' };
   }
 
@@ -1174,7 +1210,7 @@ export function registerStopCommand(program: import('commander').Command): void 
       };
 
       try {
-        const result = await runStop(payload, store, undefined, undefined, undefined, peLaunch);
+        const result = await runStop(payload, store, undefined, undefined, undefined, peLaunch, runWorkflowOrchestrationAtStop);
         writeHookStats(payload.cwd, result.outcome);
 
         if (result.outcome === 'blocked') {

@@ -9,6 +9,9 @@ import { openStore, closeStore, DEFAULT_DB_PATH } from '../../store/db.js';
 import { describeFeature1Tools, feature1ToolsStatus, stopFeature1Worker } from '../../context-engineering/worker/tools-status.js';
 import { prefetchMemoryModel, removeMemoryModel, removeMemoryToolData } from '../../context-engineering/sources/memory-model.js';
 import { FEATURE1_TOOLS_CONFIG_KEY } from '../../context-engineering/worker/worker-client.js';
+import { ensureWorkflowFile } from '../../store/project-workflow.js';
+import { withWorkflowTerminal } from '../shared/workflow-terminal.js';
+import { setWorkflowWithEditor } from './workflow.js';
 import { isConfigSet, setConfig, getConfig } from '../../store/config.js';
 import { setInstalledAtIfMissing } from '../../store/feedback-signals.js';
 import { expireSessionsForCredentialChange } from '../../store/session-reset.js';
@@ -582,6 +585,15 @@ export function buildDefaultInstallPrompts(deps: DefaultInstallPromptDeps = {}):
 
 const defaultInstallPrompts: InstallPrompts = buildDefaultInstallPrompts();
 
+async function defaultWorkflowPrompt(): Promise<boolean> {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) return false;
+  const choice = await select({
+    message: 'Set your workflow now or skip and learn?',
+    options: [{ value: 'set', label: 'Set workflow now' }, { value: 'skip', label: 'Skip and learn' }],
+  });
+  return choice === 'set';
+}
+
 export interface InstallSummary {
   apiKey:    { source: 'keychain' | 'file' | 'kept' | 'skipped' | 'nexpath_token' };
   telemetry: { enabled: boolean };
@@ -598,6 +610,9 @@ export async function installAction(
     confirmFn = defaultConfirm,
     freqPromptFn = defaultFreqPrompt,
     rolePromptFn = defaultRolePrompt,
+    workflowPromptFn = defaultWorkflowPrompt,
+    workflowEditorFn = (store, root) => withWorkflowTerminal((terminal) => setWorkflowWithEditor(store, root, terminal)),
+    projectRoot = process.cwd(),
     promptFn  = defaultInstallPrompts,
     dbPath = ':memory:',
     skipClipboardCheck = false,
@@ -619,6 +634,9 @@ export async function installAction(
     confirmFn?:           ConfirmFn;
     freqPromptFn?:        FreqPromptFn;
     rolePromptFn?:        RolePromptFn;
+    workflowPromptFn?:    () => Promise<boolean>;
+    workflowEditorFn?:    (store: Awaited<ReturnType<typeof openStore>>, root: string) => Promise<unknown>;
+    projectRoot?:         string;
     promptFn?:            InstallPrompts;
     dbPath?:              string;
     skipClipboardCheck?:  boolean;
@@ -902,6 +920,14 @@ export async function installAction(
       if (!isCancel(picked) && typeof picked === 'string') {
         setRole(store, 'role', picked);
         console.log(`✓ role = ${picked}`);
+      }
+      if (process.stdin.isTTY || workflowPromptFn !== defaultWorkflowPrompt) {
+        try {
+          if (await workflowPromptFn()) await workflowEditorFn(store, projectRoot);
+          ensureWorkflowFile(store, projectRoot);
+        } catch (error) {
+          process.stderr.write(`Workflow setup failed: ${(error as Error).message}\n`);
+        }
       }
     }
   }

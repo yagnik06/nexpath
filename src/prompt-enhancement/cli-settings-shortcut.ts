@@ -91,9 +91,30 @@ export interface PromptEnhancementSettingsControlV1 {
   readRole: () => string | undefined;
   /** Persist the chosen role. May throw — same contract as `writeFrequency`. */
   writeRole: (role: string) => void;
+  setWorkflow?: (terminal: SettingsTerminal) => Promise<boolean>;
+  readLevel?: () => StrictnessLevel;
+  writeLevel?: (level: StrictnessLevel) => void;
+  learnedSteps?: (terminal: SettingsTerminal) => Promise<void>;
 }
 
-export type PromptEnhancementSettingsViewV1 = 'root' | 'frequency' | 'role';
+type StrictnessLevel = 1 | 2 | 3 | 4 | 5;
+
+const STRICTNESS_HINTS = [
+  'PE only — just the enhanced prompt; workflow system silent, no Workflow Orchestration popup, no flags',
+  "PE + workflow list — popup shows guidance; the coding agent shows workflow topics and expands a topic's steps on request. List only, no confirm. Default",
+  'PE + list + MPS confirm — the coding agent confirms or skips each step one at a time',
+  'Stronger suggestions + MPS confirmation — clearer, more specific step suggestions, confirmed with MPS',
+  'Milestone files — everything in L4 plus the coding agent writes spec.md, implementation.md and test-plan.md in a milestone folder',
+] as const;
+
+type SettingsTerminal = {
+  readKey: () => Promise<string>;
+  paint: (frame: string) => void;
+  rows?: () => number;
+  bracketedPaste?: (enabled: boolean) => void;
+};
+
+export type PromptEnhancementSettingsViewV1 = 'root' | 'frequency' | 'role' | 'level';
 
 export interface PromptEnhancementSettingsStateV1 {
   view: PromptEnhancementSettingsViewV1;
@@ -101,6 +122,9 @@ export interface PromptEnhancementSettingsStateV1 {
   /** What the store holds right now — named in the root menu, marked "(current)" in a list. */
   frequency: string | undefined;
   role: string | undefined;
+  canSetWorkflow?: boolean;
+  canReviewLearned?: boolean;
+  level?: StrictnessLevel;
 }
 
 /** The root menu, in display order. "Done" closes it, exactly as the DS root chooser's did. */
@@ -109,6 +133,17 @@ export const PROMPT_ENHANCEMENT_SETTINGS_ROOT_ROWS_V1 = [
   { key: 'role',      label: 'Project role',       help: 'What nexpath assumes you are building, and how it guides you' },
   { key: 'done',      label: 'Done',               help: 'Back to the prompt' },
 ] as const;
+
+function settingsRootRows(state: PromptEnhancementSettingsStateV1) {
+  const [frequency, role, done] = PROMPT_ENHANCEMENT_SETTINGS_ROOT_ROWS_V1;
+  return [
+    frequency, role,
+    ...(state.level === undefined ? [] : [{ key: 'level', label: `Strictness level — ${state.level}`, help: 'Set this project’s workflow guidance level' }]),
+    ...(state.canSetWorkflow ? [{ key: 'workflow', label: 'Set workflow', help: 'Edit this project’s workflow steps' }] : []),
+    ...(state.canReviewLearned ? [{ key: 'learned', label: 'Learned steps', help: 'Review locally observed practices' }] : []),
+    done,
+  ];
+}
 
 /** Open on the root menu, carrying whatever is configured now. */
 export function buildPromptEnhancementSettingsStateV1(
@@ -125,7 +160,7 @@ function rowsFor(
 ): readonly { value: string; label: string }[] {
   if (state.view === 'frequency') return PROMPT_ENHANCEMENT_FREQUENCY_CHOICES_V1;
   if (state.view === 'role') return roleOptions;
-  return PROMPT_ENHANCEMENT_SETTINGS_ROOT_ROWS_V1.map((r) => ({ value: r.key, label: r.label }));
+  return settingsRootRows(state).map((r) => ({ value: r.key, label: r.label }));
 }
 
 /** A list opens on the configured value, or on its first row when that value has none. */
@@ -140,6 +175,9 @@ export function promptEnhancementSettingsFocusIndexV1(
 export type PromptEnhancementSettingsResultV1 =
   | { kind: 'pending' }
   | { kind: 'close' }
+  | { kind: 'set_workflow' }
+  | { kind: 'learned_steps' }
+  | { kind: 'chose_level'; level: StrictnessLevel }
   | { kind: 'chose_frequency'; level: PromptEnhancementFrequencyLevelV1 }
   | { kind: 'chose_role'; role: string };
 
@@ -154,6 +192,11 @@ export function reducePromptEnhancementSettingsV1(
   roleOptions: readonly PromptEnhancementSettingsOptionV1[],
   raw: string,
 ): { state: PromptEnhancementSettingsStateV1; result: PromptEnhancementSettingsResultV1 } {
+  if (state.view === 'level' && raw !== KEY_ESCAPE) {
+    if (raw === KEY_ENTER) return { state, result: { kind: 'chose_level', level: (state.focusIndex + 1) as StrictnessLevel } };
+    const delta = raw === `${ESC}[D` ? -1 : raw === `${ESC}[C` ? 1 : 0;
+    return { state: { ...state, focusIndex: Math.max(0, Math.min(4, state.focusIndex + delta)) }, result: { kind: 'pending' } };
+  }
   const rows = rowsFor(state, roleOptions);
   const last = Math.max(0, rows.length - 1);
 
@@ -174,10 +217,12 @@ export function reducePromptEnhancementSettingsV1(
     if (!row) return { state, result: { kind: 'pending' } };
     if (state.view === 'root') {
       if (row.value === 'done') return { state, result: { kind: 'close' } };
+      if (row.value === 'workflow') return { state, result: { kind: 'set_workflow' } };
+      if (row.value === 'learned') return { state, result: { kind: 'learned_steps' } };
       const view = row.value as PromptEnhancementSettingsViewV1;
       const focusIndex = view === 'frequency'
         ? promptEnhancementSettingsFocusIndexV1(PROMPT_ENHANCEMENT_FREQUENCY_CHOICES_V1, state.frequency)
-        : promptEnhancementSettingsFocusIndexV1(roleOptions, state.role);
+        : view === 'level' ? (state.level ?? 2) - 1 : promptEnhancementSettingsFocusIndexV1(roleOptions, state.role);
       return { state: { ...state, view, focusIndex }, result: { kind: 'pending' } };
     }
     if (state.view === 'frequency') {
@@ -200,6 +245,7 @@ const SETTINGS_SGR_V1 = (() => {
     gray: `${e}[90m`,
     dim: `${e}[2m`,
     bold: `${e}[1m`,
+    selected: `${e}[1;30;106m`,
     reset: `${e}[0m`,
   };
 })();
@@ -210,6 +256,7 @@ const LIST_FOOTER_V1 = '↑↓ move · Enter save · Esc back' as const;
 function headingFor(view: PromptEnhancementSettingsViewV1): string {
   if (view === 'frequency') return '◆ NEXPATH CLI · Advisory frequency';
   if (view === 'role') return '◆ NEXPATH CLI · Project role';
+  if (view === 'level') return '◆ NEXPATH CLI · Strictness level';
   return '◆ NEXPATH CLI · Settings';
 }
 
@@ -231,6 +278,28 @@ export function renderPromptEnhancementSettingsFrameV1(
     '',
   ];
 
+  if (state.view === 'level') {
+    const slider = STRICTNESS_HINTS.map((_, index) => {
+      const level = index + 1;
+      if (index === state.focusIndex) {
+        return c ? `${c.selected}[●${level}]${c.reset}` : `[●${level}]`;
+      }
+      return c ? `${c.dim}  ${level} ${c.reset}` : `  ${level} `;
+    });
+    const hint = STRICTNESS_HINTS[state.focusIndex];
+    const separator = hint.indexOf(' — ');
+    const emphasis = separator === -1 ? hint : hint.slice(0, separator);
+    const description = c ? `${c.bold}${emphasis}${c.reset}${hint.slice(emphasis.length)}` : hint;
+    lines.push(`Level ${slider.join(' ')}`, description);
+    if (state.level !== undefined && state.level !== state.focusIndex + 1) {
+      const saved = `Saved: Level ${state.level}`;
+      lines.push(c ? `${c.dim}${saved}${c.reset}` : saved);
+    }
+    const keys = ['←→ slide', 'Enter save', 'Esc back'];
+    lines.push('', c ? keys.map((key) => `${c.cyan}${key}${c.reset}`).join(' · ') : keys.join(' · '));
+    return lines.join('\n');
+  }
+
   const pushRow = (label: string, focused: boolean, help: string | undefined): void => {
     if (c) {
       const bullet = focused ? `${c.green}●${c.reset}` : `${c.gray}○${c.reset}`;
@@ -243,7 +312,7 @@ export function renderPromptEnhancementSettingsFrameV1(
 
   if (state.view === 'root') {
     const roleLabel = roleOptions.find((o) => o.value === state.role)?.label;
-    PROMPT_ENHANCEMENT_SETTINGS_ROOT_ROWS_V1.forEach((row, index) => {
+    settingsRootRows(state).forEach((row, index) => {
       const value = row.key === 'frequency' ? promptEnhancementFrequencyLabelV1(state.frequency)
         : row.key === 'role' ? roleLabel
           : undefined;
@@ -267,11 +336,13 @@ export function renderPromptEnhancementSettingsFrameV1(
   return lines.join('\n');
 }
 
+type SettingsName = 'frequency' | 'role' | 'workflow' | 'level' | 'learned';
+
 export interface PromptEnhancementSettingsOutcomeV1 {
   /** What was saved in this visit, in order. Empty when the user only looked. */
-  saved: readonly { setting: 'frequency' | 'role'; value: string }[];
+  saved: readonly { setting: SettingsName; value: string }[];
   /** Writes that threw, with the reason — the popup survives a locked or read-only store. */
-  failed: readonly { setting: 'frequency' | 'role'; reason: string }[];
+  failed: readonly { setting: SettingsName; reason: string }[];
 }
 
 /**
@@ -281,10 +352,8 @@ export interface PromptEnhancementSettingsOutcomeV1 {
  * be a poor trade). A save returns to the root, so both settings can be changed in one visit, exactly
  * as the DS root chooser did. A failed write is reported, never thrown.
  */
-export async function runPromptEnhancementSettingsChooserV1(input: {
+export async function runPromptEnhancementSettingsChooserV1(input: SettingsTerminal & {
   control: PromptEnhancementSettingsControlV1;
-  readKey: () => Promise<string>;
-  paint: (frame: string) => void;
   colorize?: boolean;
 }): Promise<PromptEnhancementSettingsOutcomeV1> {
   const { control } = input;
@@ -295,10 +364,13 @@ export async function runPromptEnhancementSettingsChooserV1(input: {
       return undefined;
     }
   };
-  const saved: { setting: 'frequency' | 'role'; value: string }[] = [];
-  const failed: { setting: 'frequency' | 'role'; reason: string }[] = [];
+  const saved: { setting: SettingsName; value: string }[] = [];
+  const failed: { setting: SettingsName; reason: string }[] = [];
 
   let state = buildPromptEnhancementSettingsStateV1(read(control.readFrequency), read(control.readRole));
+  state.canSetWorkflow = Boolean(control.setWorkflow);
+  state.canReviewLearned = Boolean(control.learnedSteps);
+  state.level = control.readLevel?.();
   const paint = (): void => input.paint(
     renderPromptEnhancementSettingsFrameV1(state, control.roleOptions, { colorize: input.colorize }),
   );
@@ -312,6 +384,33 @@ export async function runPromptEnhancementSettingsChooserV1(input: {
     const result = stepped.result;
 
     if (result.kind === 'close') return { saved, failed };
+
+    if (result.kind === 'chose_level' && control.writeLevel) {
+      try {
+        control.writeLevel(result.level);
+        state.level = result.level;
+        saved.push({ setting: 'level', value: String(result.level) });
+      } catch (error) {
+        failed.push({ setting: 'level', reason: error instanceof Error ? error.message : String(error) });
+      }
+      state = { ...state, view: 'root', focusIndex: 0 };
+    }
+
+    if (result.kind === 'set_workflow' && control.setWorkflow) {
+      try {
+        if (await control.setWorkflow(input)) saved.push({ setting: 'workflow', value: 'saved' });
+      } catch (error) {
+        failed.push({ setting: 'workflow', reason: error instanceof Error ? error.message : String(error) });
+      }
+    }
+
+    if (result.kind === 'learned_steps' && control.learnedSteps) {
+      try {
+        await control.learnedSteps(input);
+      } catch (error) {
+        failed.push({ setting: 'learned', reason: error instanceof Error ? error.message : String(error) });
+      }
+    }
 
     if (result.kind === 'chose_frequency' || result.kind === 'chose_role') {
       const setting = result.kind === 'chose_frequency' ? 'frequency' : 'role';

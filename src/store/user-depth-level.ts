@@ -8,11 +8,16 @@
 
 import { saveStore, type Store } from './db.js';
 import { SCHEMA_VERSION } from './schema.js';
+import type { MaturityLevel } from '../decision-session/content-template-schema.js';
+import { resolve } from 'node:path';
+
+export const COLD_START_LEVEL: MaturityLevel = 2;
 
 export interface UserDepthRow {
   projectRoot: string;
   /** Current maturity band 1–5. */
   currentLevel: number;
+  manualLevel?: MaturityLevel | null;
   /** Consecutive above-level detections accumulated toward a +1 graduation. */
   stabilityCounter: number;
   /** Epoch ms of the last +1 graduation, or null if never graduated. */
@@ -32,11 +37,12 @@ function mapRow(row: (string | number | null | Uint8Array)[]): UserDepthRow {
     hysteresisCounter: row[4] as number,
     schemaVersion:     row[5] as number,
     updatedAt:         row[6] as number,
+    manualLevel:       row[7] as MaturityLevel | null,
   };
 }
 
 const SELECT_COLS =
-  'project_root, current_level, stability_counter, last_graduation_at, hysteresis_counter, schema_version, updated_at';
+  'project_root, current_level, stability_counter, last_graduation_at, hysteresis_counter, schema_version, updated_at, manual_level';
 
 /** Read the maturity row for a project, or null if none exists yet. */
 export function getUserDepthLevel(store: Store, projectRoot: string): UserDepthRow | null {
@@ -62,15 +68,16 @@ export function upsertUserDepthLevel(
   store.db.run(
     `INSERT INTO user_depth_level
        (project_root, current_level, stability_counter, last_graduation_at,
-        hysteresis_counter, schema_version, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)
+        hysteresis_counter, schema_version, updated_at, manual_level)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(project_root) DO UPDATE SET
        current_level      = excluded.current_level,
        stability_counter  = excluded.stability_counter,
        last_graduation_at = excluded.last_graduation_at,
        hysteresis_counter = excluded.hysteresis_counter,
        schema_version     = excluded.schema_version,
-       updated_at         = excluded.updated_at`,
+       updated_at         = excluded.updated_at,
+       manual_level       = CASE WHEN ? THEN excluded.manual_level ELSE user_depth_level.manual_level END`,
     [
       row.projectRoot,
       row.currentLevel,
@@ -79,7 +86,27 @@ export function upsertUserDepthLevel(
       row.hysteresisCounter,
       row.schemaVersion ?? SCHEMA_VERSION,
       row.updatedAt,
+      row.manualLevel ?? null,
+      row.manualLevel === undefined ? 0 : 1,
     ],
+  );
+  saveStore(store);
+}
+
+export function effectiveWorkflowLevel(row: Pick<UserDepthRow, 'manualLevel' | 'currentLevel'> | null): MaturityLevel {
+  const level = row?.manualLevel ?? row?.currentLevel ?? COLD_START_LEVEL;
+  return Number.isInteger(level) && level >= 1 && level <= 5 ? level as MaturityLevel : COLD_START_LEVEL;
+}
+
+export function setManualLevelOverride(store: Store, projectRoot: string, level: MaturityLevel | null): void {
+  if (level !== null && (!Number.isInteger(level) || level < 1 || level > 5)) {
+    throw new Error('Strictness level must be between 1 and 5');
+  }
+  store.db.run(
+    `INSERT INTO user_depth_level (project_root, current_level, manual_level, schema_version, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(project_root) DO UPDATE SET manual_level = excluded.manual_level`,
+    [resolve(projectRoot), COLD_START_LEVEL, level, SCHEMA_VERSION, Date.now()],
   );
   saveStore(store);
 }

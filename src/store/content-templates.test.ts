@@ -50,6 +50,7 @@ describe('schema — versioned tables', () => {
   it('user_depth_level has the planned columns', () => {
     expect(columnsOf(store, 'user_depth_level')).toEqual([
       'project_root', 'current_level', 'stability_counter', 'last_graduation_at', 'hysteresis_counter', 'schema_version', 'updated_at',
+      'manual_level',
     ]);
   });
 });

@@ -2,6 +2,10 @@ import { getConfig } from '../../store/config.js';
 import { setAdvisoryFrequency, setRole, VALID_ROLES } from './config-setters.js';
 import { ROLE_OPTIONS } from './role-description.js';
 import type { Store } from '../../store/db.js';
+import { resolve } from 'node:path';
+import { effectiveWorkflowLevel, getUserDepthLevel, setManualLevelOverride } from '../../store/user-depth-level.js';
+import { setWorkflowWithEditor } from '../commands/workflow.js';
+import { showManualLearnedCard } from './workflow-learned-card.js';
 import type {
   PromptEnhancementSettingsControlV1,
   PromptEnhancementFrequencyLevelV1,
@@ -33,6 +37,10 @@ export function buildPromptEnhancementSettingsControlV1(
   const readScoped = (scopedKey: string, globalKey: string): string | undefined =>
     getConfig(store.db, scopedKey) ?? getConfig(store.db, globalKey) ?? undefined;
   return {
+    readLevel: () => effectiveWorkflowLevel(getUserDepthLevel(store, resolve(projectRoot))),
+    writeLevel: (level) => setManualLevelOverride(store, projectRoot, level),
+    setWorkflow: (terminal) => setWorkflowWithEditor(store, projectRoot, terminal),
+    learnedSteps: (terminal) => showManualLearnedCard(store, projectRoot, terminal),
     readFrequency: () => readScoped(frequencyKey, 'advisory_frequency'),
     // Validated by the setters; a throw is reported to the chooser as "not saved" rather than taking
     // the popup down with it.

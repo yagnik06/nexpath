@@ -43,6 +43,8 @@ export default defineConfig({
     exclude: [
       ...configDefaults.exclude,
       'src/ext-vscode/**',
+      // This standalone benchmark suite registers with node:test, not Vitest.
+      'Nexpath_benchmark/custom_harness/runner/agent-driver.test.mjs',
       ...(planningSubmodulePresent ? [] : NEEDS_PLANNING_SUBMODULE),
     ],
   },

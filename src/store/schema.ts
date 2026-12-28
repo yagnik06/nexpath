@@ -172,7 +172,8 @@ CREATE TABLE IF NOT EXISTS user_depth_level (
   last_graduation_at INTEGER,
   hysteresis_counter INTEGER NOT NULL DEFAULT 0,
   schema_version     INTEGER NOT NULL,
-  updated_at         INTEGER NOT NULL
+  updated_at         INTEGER NOT NULL,
+  manual_level       INTEGER CHECK (manual_level BETWEEN 1 AND 5)
 );
 
 CREATE TABLE IF NOT EXISTS prompt_enhancement_memory (
@@ -357,6 +358,8 @@ export function applyIncrementalMigrations(db: Database): void {
       db.run(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
     }
   };
+
+  addIfMissing('user_depth_level', 'manual_level', 'INTEGER CHECK (manual_level BETWEEN 1 AND 5)');
 
   // v0.1.1 — Phase B
   addIfMissing('projects', 'detected_language',      'TEXT');

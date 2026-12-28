@@ -5,7 +5,37 @@ import { resolveRecord } from './content-template-engine.js';
 import { composeDeterministicOptions } from './engine-option-generator.js';
 import type { ContentTemplateRecord } from './content-template-schema.js';
 import { openStore } from '../store/db.js';
-import { upsertContentTemplate } from '../store/content-templates.js';
+import { deleteContentTemplate, upsertContentTemplate } from '../store/content-templates.js';
+import { emptyWorkflow, USER_WORKFLOW } from '../store/workflow-topics.js';
+
+it('serves the complete uploaded workflow by project and falls back after corruption or reset', async () => {
+  const store = await openStore(':memory:');
+  try {
+    const lookup = autogenAwareLookup(store, '/p', USER_WORKFLOW);
+    const preset = resolveRecord(lookup)!;
+    expect(preset.source).toBe('shipped');
+    expect(lookup('uploaded')).toBeUndefined();
+    expect(lookup('autogen')).toBeUndefined();
+    const sections = emptyWorkflow();
+    sections[1].steps.push('plan tests', 'run tests');
+    sections[3].steps.push('commit');
+    const uploaded = { ...preset.record, source: 'uploaded', sections };
+    const key = { projectRoot: '/p', signalType: USER_WORKFLOW, source: 'uploaded' } as const;
+    upsertContentTemplate(store, { ...key, record: uploaded });
+    expect(lookup('uploaded')).toEqual(uploaded);
+    expect(lookup('shipped')).toEqual(preset.record);
+    expect(resolveRecord(lookup)).toEqual({ record: uploaded, source: 'uploaded' });
+    expect(autogenAwareLookup(store, '/q', USER_WORKFLOW)('uploaded')).toBeUndefined();
+    upsertContentTemplate(store, { ...key, record: { ...uploaded, sections: [...sections].reverse() } });
+    expect(lookup('uploaded')).toBeUndefined();
+    expect(resolveRecord(lookup)).toEqual(preset);
+    upsertContentTemplate(store, { ...key, record: uploaded });
+    deleteContentTemplate(store, '/p', USER_WORKFLOW, 'uploaded');
+    expect(resolveRecord(lookup)).toEqual(preset);
+  } finally {
+    store.db.close();
+  }
+});
 
 describe('content-template source lookup by signalType', () => {
   const sample = SHIPPED_CONTENT_TEMPLATES[0];

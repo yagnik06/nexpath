@@ -14,6 +14,7 @@
  */
 
 import { SCHEMA_VERSION } from '../store/schema.js';
+import { isWorkflowSections, USER_WORKFLOW, type WorkflowSection } from '../store/workflow-topics.js';
 
 /** Maturity levels the content surface supports — declared in ONE place. Adding a
  *  6th level = extend this array + author its forms; no logic rewrite. */
@@ -100,6 +101,8 @@ export interface ContentTemplateRecord {
   signalType: string;
   source: ContentTemplateSource;
   schemaVersion: number;
+  /** Fixed-topic steps for USER_WORKFLOW; this signal has no advisory forms. */
+  sections?: WorkflowSection[];
   /**
    * The user-facing popup question line (the "…?" shown above the options). A migrated signal has
    * NO static DecisionContent, so the serving path uses this as the popup question (and the pinch
@@ -199,6 +202,17 @@ export function validateContentTemplateRecord(record: unknown): ValidationResult
   if (!CONTENT_TEMPLATE_SOURCES.includes(r.source)) errors.push(`source must be one of ${CONTENT_TEMPLATE_SOURCES.join('|')}`);
   if (typeof r.schemaVersion !== 'number' || r.schemaVersion > SCHEMA_VERSION) {
     errors.push(`schemaVersion must be a number <= ${SCHEMA_VERSION}`);
+  }
+
+  if (r.signalType === USER_WORKFLOW) {
+    if (!isWorkflowSections(r.sections) || !r.sections.some(({ steps }) => steps.length > 0)) {
+      errors.push('USER_WORKFLOW must contain the fixed sections and at least one step');
+    }
+    if (!r.levelForms || typeof r.levelForms !== 'object' || Object.keys(r.levelForms).length !== 0
+      || !Array.isArray(r.slots) || r.slots.length !== 0) {
+      errors.push('USER_WORKFLOW must have empty levelForms and slots');
+    }
+    return { ok: errors.length === 0, errors };
   }
 
   // levelForms — sparse, level-1 floor mandatory, each form well-formed.

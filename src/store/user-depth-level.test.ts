@@ -1,8 +1,10 @@
 import { describe, it, expect } from 'vitest';
 import { openStore, type Store } from './db.js';
-import { migrate, SCHEMA_VERSION } from './schema.js';
+import { applyIncrementalMigrations, migrate, SCHEMA_VERSION } from './schema.js';
 import {
   getUserDepthLevel,
+  effectiveWorkflowLevel,
+  setManualLevelOverride,
   listUserDepthLevels,
   upsertUserDepthLevel,
   type UserDepthRow,
@@ -28,6 +30,27 @@ async function mem(): Promise<Store> {
 }
 
 describe('user-depth-level — CRUD', () => {
+  it('migrates existing rows and preserves the per-project override through computed updates', async () => {
+    const store = await mem();
+    try {
+      upsertUserDepthLevel(store, row('/p', 3));
+      store.db.run('ALTER TABLE user_depth_level DROP COLUMN manual_level');
+      applyIncrementalMigrations(store.db);
+      applyIncrementalMigrations(store.db);
+      expect(getUserDepthLevel(store, '/p')?.manualLevel).toBeNull();
+      expect(effectiveWorkflowLevel(getUserDepthLevel(store, '/p'))).toBe(3);
+      setManualLevelOverride(store, '/p', 4);
+      upsertUserDepthLevel(store, row('/p', 2));
+      expect(effectiveWorkflowLevel(getUserDepthLevel(store, '/p'))).toBe(4);
+      expect(effectiveWorkflowLevel(getUserDepthLevel(store, '/q'))).toBe(2);
+      setManualLevelOverride(store, '/q', 1);
+      expect(getUserDepthLevel(store, '/q')).toMatchObject({ currentLevel: 2, manualLevel: 1 });
+      setManualLevelOverride(store, '/p', null);
+      expect(effectiveWorkflowLevel(getUserDepthLevel(store, '/p'))).toBe(2);
+    } finally {
+      store.db.close();
+    }
+  });
   it('round-trips a row and stamps schema_version', async () => {
     const store = await mem();
     upsertUserDepthLevel(store, row('/p', 3, { stabilityCounter: 1, lastGraduationAt: NOW }));
