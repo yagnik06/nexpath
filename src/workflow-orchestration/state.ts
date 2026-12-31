@@ -1,13 +1,17 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { readWorkflowState, writeWorkflowState } from '../store/nexpath-files.js';
+import { readWorkflowState, workflowMilestonePath, writeWorkflowState } from '../store/nexpath-files.js';
 import type { MaturityLevel } from '../decision-session/content-template-schema.js';
 import type { OrchestrationOutcome } from './popup.js';
+import { applyMilestoneDirective, type MilestoneDirective, type WorkflowMilestone } from './milestones.js';
 
-type Offer = { token: string; promptIndex: number; level: MaturityLevel; expiresAt: number };
+type TurnIdentity = { promptIndex: number; captureSessionId?: string };
+type Offer = TurnIdentity & { token: string; level: MaturityLevel; expiresAt: number };
 type SessionOrchestration = {
-  handled?: { promptIndex: number; level: MaturityLevel };
+  handled?: TurnIdentity & { level: MaturityLevel };
   offer?: Offer;
   echo?: { digest: string; expiresAt: number };
+  milestone?: WorkflowMilestone;
+  milestoneDirective?: TurnIdentity & { notice?: string };
 };
 
 const digest = (text: string) => createHash('sha256').update(text).digest('hex');
@@ -24,31 +28,36 @@ function write(root: string, sessionId: string, value: SessionOrchestration): vo
 }
 
 export function beginOrchestrationOffer(
-  root: string, sessionId: string, promptIndex: number, level: MaturityLevel, now: number,
+  root: string, sessionId: string, turn: TurnIdentity, level: MaturityLevel, now: number,
 ): Offer | undefined {
   const sessions = read(root);
   const session = Object.hasOwn(sessions, sessionId) ? sessions[sessionId] : {};
   if (session.offer && session.offer.expiresAt > now) return undefined;
-  if (session.handled?.promptIndex === promptIndex && session.handled.level === level) return undefined;
-  const offer = { token: randomUUID(), promptIndex, level, expiresAt: now + 65_000 };
+  if (session.handled?.promptIndex === turn.promptIndex && session.handled.level === level
+    && (!session.handled.captureSessionId || session.handled.captureSessionId === turn.captureSessionId)) return undefined;
+  const offer = { token: randomUUID(), ...turn, level, expiresAt: now + 65_000 };
   write(root, sessionId, { ...session, offer });
   return offer;
 }
 
-export function noteSilentLevel(root: string, sessionId: string, promptIndex: number): void {
+export function noteSilentLevel(root: string, sessionId: string, turn: TurnIdentity): void {
   const session = read(root)[sessionId];
   if (!session?.handled || session.handled.level === 1 || (session.offer && session.offer.expiresAt > Date.now())) return;
-  write(root, sessionId, { ...session, handled: { promptIndex, level: 1 } });
+  write(root, sessionId, { ...session, handled: { ...turn, level: 1 } });
 }
 
 export function finishOrchestrationOffer(
   root: string, sessionId: string, offer: Offer, outcome?: OrchestrationOutcome, basePrompt?: string,
+  milestone?: WorkflowMilestone,
 ): boolean {
   const session = read(root)[sessionId];
   if (session?.offer?.token !== offer.token) return false;
   const { offer: _offer, ...next } = session;
-  if (outcome) next.handled = { promptIndex: offer.promptIndex, level: offer.level };
-  if (basePrompt) next.echo = { digest: digest(basePrompt), expiresAt: Date.now() + 120_000 };
+  if (outcome) next.handled = { promptIndex: offer.promptIndex, captureSessionId: offer.captureSessionId, level: offer.level };
+  if (basePrompt) {
+    next.echo = { digest: digest(basePrompt), expiresAt: Date.now() + 120_000 };
+    if (!next.milestone && milestone) next.milestone = milestone;
+  }
   write(root, sessionId, next);
   return true;
 }
@@ -67,4 +76,35 @@ export function isWorkflowOrchestrationEcho(root: string, prompt: string): boole
 
 export function milestoneId(sessionId: string, promptIndex: number): string {
   return digest(JSON.stringify([sessionId, promptIndex])).slice(0, 12);
+}
+
+export function recordMilestoneDirective(
+  root: string, sessionId: string, turn: TurnIdentity, directive: MilestoneDirective,
+): void {
+  const sessions = read(root);
+  const session = Object.hasOwn(sessions, sessionId) ? sessions[sessionId] : {};
+  if (session.milestoneDirective?.captureSessionId === turn.captureSessionId
+    && session.milestoneDirective?.promptIndex === turn.promptIndex) return;
+  const { milestone, notice } = applyMilestoneDirective(root, session.milestone, directive,
+    (goal) => milestonePathForTurn(goal, sessionId, turn),
+  );
+  write(root, sessionId, { ...session, milestone, milestoneDirective: { ...turn, notice } });
+}
+
+function milestonePathForTurn(goal: string, sessionId: string, turn: TurnIdentity): string {
+  return workflowMilestonePath(goal, milestoneId(turn.captureSessionId ?? sessionId, turn.promptIndex));
+}
+
+export function selectMilestoneForTurn(root: string, sessionId: string, turn: TurnIdentity, goal: string): {
+  milestone?: WorkflowMilestone; notice?: string;
+} {
+  const session = read(root)[sessionId] ?? {};
+  const directive = session.milestoneDirective;
+  if (directive?.promptIndex === turn.promptIndex && directive.captureSessionId === turn.captureSessionId) {
+    return { milestone: session.milestone, notice: directive.notice };
+  }
+  return { milestone: session.milestone ?? {
+    path: milestonePathForTurn(goal, sessionId, turn),
+    phase: 'planning',
+  } };
 }

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -8,7 +8,7 @@ import type { WorkflowTerminal } from '../cli/shared/workflow-terminal.js';
 import { closeStore, openStore } from '../store/db.js';
 import { readWorkflow, readWorkflowState } from '../store/nexpath-files.js';
 import { upsertPendingAdvisory } from '../store/pending-advisories.js';
-import { setManualLevelOverride } from '../store/user-depth-level.js';
+import { effectiveWorkflowLevel, getUserDepthLevel, setManualLevelOverride } from '../store/user-depth-level.js';
 import { buildOrchestrationContent, MILESTONE_FILES } from './base-prompts.js';
 import { renderOrchestrationReview, runOrchestrationPopup } from './popup.js';
 import { isWorkflowOrchestrationEcho } from './state.js';
@@ -153,6 +153,72 @@ it('records outcomes per turn, takes a level snapshot, and recognizes only its o
   }
 });
 
+it('keeps Level 5 across two milestones in one chat and separates planning from implementation', async () => {
+  const dbPath = join(root, 'store.db');
+  let store = await openStore(dbPath);
+  const turn = {
+    projectRoot: root, sessionId: 'same-chat', promptIndex: 0, captureSessionId: 'first-capture',
+  };
+  const show = (goal: string, ...keys: string[]) => {
+    turn.promptIndex++;
+    return runWorkflowOrchestrationAtStop(store, { ...turn, goal },
+      async (run) => run(terminal(...(keys.length ? keys : ['c', 'a'])).io));
+  };
+  const pathFrom = (prompt: string | undefined) =>
+    prompt!.match(/`(\.nexpath\/milestones\/[^`]+)`/)![1];
+  const documents = ['spec.md', 'implementation.md', 'test-plan.md'];
+  const writeAgentDocuments = (path: string, text: string) => {
+    mkdirSync(join(root, path), { recursive: true });
+    for (const file of documents) writeFileSync(join(root, path, file), `${text}: ${file}`);
+  };
+  const source = join(root, 'greet.js');
+  writeFileSync(source, 'export const greet = () => "Hello";\n');
+  try {
+    setManualLevelOverride(store, root, 5);
+    await expect(show('A discarded implicit draft', 'x')).resolves.toBeUndefined();
+    const first = await show('start milestone: First greeting');
+    const firstPath = pathFrom(first);
+    expect(firstPath).toContain('first-greeting-');
+    expect(first).toContain('This milestone is in planning only.');
+    expect(existsSync(join(root, firstPath))).toBe(false);
+    expect(pathFrom(await show('What will we test?'))).toBe(firstPath);
+    expect(await show('implement milestone')).toContain('missing one or more required documents');
+    expect(await show('finish milestone')).toContain('This milestone is still in planning');
+    expect(pathFrom(await show('start milestone: Too early'))).toBe(firstPath);
+
+    // The coding agent owns these writes. Simulate its planning and then the verified first implementation.
+    writeAgentDocuments(firstPath, 'first');
+    expect(await show('implement milestone')).toContain('The user asked to implement this milestone.');
+    const implementedSource = 'export const greet = () => "Hello, guest!";\n';
+    writeFileSync(source, implementedSource);
+    expect(await show('finish milestone')).toContain('is finished');
+    expect(pathFrom(await show('What just finished?'))).toBe(firstPath);
+
+    closeStore(store);
+    store = await openStore(dbPath);
+    turn.captureSessionId = 'new-capture-same-chat';
+    turn.promptIndex = 0;
+    const second = await show('start milestone: Add welcome\nPlan only; do not edit application code.');
+    const secondPath = pathFrom(second);
+    expect(secondPath).toContain('add-welcome-');
+    expect(secondPath).not.toBe(firstPath);
+    expect(second).toContain('Do not edit application code');
+    expect(second).toContain('wait for the user to say `implement milestone`');
+    expect(existsSync(join(root, secondPath))).toBe(false);
+    writeAgentDocuments(secondPath, 'second');
+
+    const followUp = await show('Expand Testing', 'c', 'a');
+    expect(pathFrom(followUp)).toBe(secondPath);
+    expect(followUp).toContain('planning only');
+    expect(effectiveWorkflowLevel(getUserDepthLevel(store, root))).toBe(5);
+    expect(readFileSync(source, 'utf8')).toBe(implementedSource);
+    expect(readdirSync(join(root, secondPath)).sort()).toEqual([...documents].sort());
+    for (const file of documents) expect(readFileSync(join(root, firstPath, file), 'utf8')).toBe(`first: ${file}`);
+  } finally {
+    closeStore(store);
+  }
+});
+
 it('runs last on the normal Stop path and uses the existing block outcome without popup chrome', async () => {
   const store = await openStore(':memory:');
   try {
@@ -175,6 +241,38 @@ it('runs last on the normal Stop path and uses the existing block outcome withou
     expect(launch).not.toHaveBeenCalled();
     expect(await stop(false)).toEqual({ outcome: 'blocked', reason: buildOrchestrationContent(2)?.basePrompt });
     expect(await stop(false)).toEqual({ outcome: 'no_pending' });
+  } finally {
+    closeStore(store);
+  }
+});
+
+it('remembers an explicit Level 5 start when a higher-priority Stop outcome defers the popup', async () => {
+  const store = await openStore(':memory:');
+  try {
+    setManualLevelOverride(store, root, 5);
+    const session = SessionStateManager.load(store, root);
+    function capture(text: string): void {
+      const index = ++session.current.promptCount;
+      session.current.promptHistory.push({ index, text, capturedAt: Date.now(), classifiedStage: null, confidence: null });
+      session.setDetectedLanguage(store, undefined);
+    }
+    capture('start milestone: Preserve this goal');
+    upsertPendingAdvisory(store, {
+      projectRoot: root, sessionId: session.current.sessionId, stage: 'implementation',
+      flagType: 'absence:test_creation', pinchLabel: 'Test', promptCount: 1,
+    });
+    const launch = vi.fn<typeof runWorkflowOrchestrationAtStop>((db, turn) =>
+      runWorkflowOrchestrationAtStop(db, turn, async (run) => run(terminal('c', 'a').io)),
+    );
+    const payload = { cwd: root, session_id: 'agent', hook_event_name: 'Stop', stop_hook_active: false };
+    const stop = () => runStop(payload, store, undefined, undefined, undefined, undefined, launch);
+    expect(await stop()).toEqual({ outcome: 'advisory_disabled' });
+    expect(launch).not.toHaveBeenCalled();
+
+    capture('Expand Testing');
+    expect(await stop()).toEqual({
+      outcome: 'blocked', reason: expect.stringContaining('.nexpath/milestones/preserve-this-goal-'),
+    });
   } finally {
     closeStore(store);
   }

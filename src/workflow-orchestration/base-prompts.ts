@@ -1,4 +1,5 @@
 import type { MaturityLevel } from '../decision-session/content-template-schema.js';
+import type { MilestonePhase } from './milestones.js';
 
 export type OrchestrationLevel = Exclude<MaturityLevel, 1>;
 
@@ -31,7 +32,9 @@ export const MILESTONE_FILES = [
   'test-plan.md — how to verify it',
 ];
 
-export function buildOrchestrationContent(level: MaturityLevel, milestonePath?: string): OrchestrationContent | undefined {
+export function buildOrchestrationContent(
+  level: MaturityLevel, milestonePath?: string, milestonePhase?: MilestonePhase, milestoneNotice?: string,
+): OrchestrationContent | undefined {
   if (level === 1) return undefined;
   const variants = {
     2: {
@@ -77,9 +80,26 @@ export function buildOrchestrationContent(level: MaturityLevel, milestonePath?: 
   };
   if (level === 5 && !milestonePath) throw new Error('Level 5 needs a milestone folder');
   const { name, rules, bullets } = variants[level];
+  const workflowRules = [OVERVIEW, ...rules];
+  const reviewBullets = [...OVERVIEW_BULLETS, ...bullets];
+  if (level === 5 && milestonePhase === 'planning') {
+    workflowRules[workflowRules.length - 1] = `This milestone is in planning only. Write or update \`spec.md\` (what to build), then \`implementation.md\` (how to build it), then \`test-plan.md\` (how to verify it), together in \`${milestonePath}\`. Create the folder if needed. Preserve documents from earlier milestones. Do not edit application code, apply patches, or start implementation. Confirming a workflow step does not authorize implementation. Once the three documents are ready, report them and wait for the user to say \`implement milestone\`.`;
+    reviewBullets[reviewBullets.length - 2] = 'Planning only: write the three milestone documents and wait for `implement milestone`. Do not edit application code.';
+  } else if (level === 5 && milestonePhase === 'implementation') {
+    workflowRules[workflowRules.length - 1] = `The user asked to implement this milestone. Read the existing \`spec.md\`, \`implementation.md\`, and \`test-plan.md\` in \`${milestonePath}\`. Follow them and verify the work. Use this same folder for follow-ups and leave previous milestones untouched. After verification, report the results so the user can say \`finish milestone\`.`;
+    reviewBullets[reviewBullets.length - 2] = 'Implementation requested: follow the three existing milestone documents and verify the work.';
+  } else if (level === 5 && milestonePhase === 'finished') {
+    workflowRules.splice(0, workflowRules.length,
+      `The milestone in \`${milestonePath}\` is finished. Leave its files and application code unchanged. Do not start another milestone automatically. The user can say \`start milestone: <goal>\` to start planning a new milestone.`);
+    reviewBullets.splice(0, reviewBullets.length, 'Milestone finished. Start another explicitly with `start milestone: <goal>`.');
+  }
+  if (level === 5 && milestoneNotice) {
+    workflowRules.unshift(`Tell the user: ${milestoneNotice}`);
+    reviewBullets.unshift(milestoneNotice);
+  }
   return {
-    level, name, bullets: [...OVERVIEW_BULLETS, ...bullets],
-    basePrompt: [INTRO, PRECEDENCE, OVERVIEW, ...rules, CONTINUE_IF_EMPTY].join(' '),
+    level, name, bullets: reviewBullets,
+    basePrompt: [INTRO, PRECEDENCE, ...workflowRules, ...(milestonePhase === 'finished' && level === 5 ? [] : [CONTINUE_IF_EMPTY])].join(' '),
     milestonePath: level === 5 ? milestonePath : undefined,
   };
 }

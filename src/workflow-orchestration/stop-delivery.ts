@@ -3,41 +3,68 @@ import { withWorkflowTerminal } from '../cli/shared/workflow-terminal.js';
 import { withReleasedStoreLockV1, type Store } from '../store/db.js';
 import { ensureWorkflowFile } from '../store/project-workflow.js';
 import { effectiveWorkflowLevel, getUserDepthLevel } from '../store/user-depth-level.js';
-import { workflowMilestonePath } from '../store/nexpath-files.js';
 import { buildOrchestrationContent } from './base-prompts.js';
+import { parseMilestoneDirective } from './milestones.js';
 import { runOrchestrationPopup } from './popup.js';
-import { beginOrchestrationOffer, finishOrchestrationOffer, milestoneId, noteSilentLevel } from './state.js';
+import {
+  beginOrchestrationOffer, finishOrchestrationOffer, noteSilentLevel, recordMilestoneDirective,
+  selectMilestoneForTurn,
+} from './state.js';
 
 export type OrchestrationTurn = {
   projectRoot: string;
   sessionId: string;
   promptIndex: number;
+  captureSessionId?: string;
   goal: string;
 };
+
+/** Remember explicit milestone commands even when an existing popup takes priority at this Stop. */
+export function captureWorkflowMilestoneDirectiveAtStop(store: Store, turn: OrchestrationTurn): void {
+  const directive = parseMilestoneDirective(turn.goal);
+  if (!directive || turn.promptIndex < 1) return;
+  const root = resolve(turn.projectRoot);
+  try {
+    if (effectiveWorkflowLevel(getUserDepthLevel(store, root)) === 5) {
+      recordMilestoneDirective(root, turn.sessionId,
+        { promptIndex: turn.promptIndex, captureSessionId: turn.captureSessionId }, directive);
+    }
+  } catch {
+    // Do not interrupt the existing Stop flow if the local workflow state is unavailable.
+  }
+}
 
 export async function runWorkflowOrchestrationAtStop(
   store: Store, turn: OrchestrationTurn, openTerminal = withWorkflowTerminal,
 ): Promise<string | undefined> {
   if (turn.promptIndex < 1) return undefined;
-  const { sessionId, promptIndex } = turn;
+  const { sessionId, promptIndex, captureSessionId } = turn;
+  const identity = { promptIndex, captureSessionId };
   const projectRoot = resolve(turn.projectRoot);
   try {
     const level = effectiveWorkflowLevel(getUserDepthLevel(store, projectRoot));
     if (level === 1) {
-      noteSilentLevel(projectRoot, sessionId, promptIndex);
+      noteSilentLevel(projectRoot, sessionId, identity);
       return undefined;
     }
+    if (level === 5) captureWorkflowMilestoneDirectiveAtStop(store, turn);
     return await openTerminal(async (terminal) => {
       if ((terminal.rows?.() ?? 24) < 7 || (terminal.columns?.() ?? 80) < 28) return undefined;
-      const offer = beginOrchestrationOffer(projectRoot, sessionId, promptIndex, level, Date.now());
+      const offer = beginOrchestrationOffer(projectRoot, sessionId, identity, level, Date.now());
       if (!offer) return undefined;
       try {
         ensureWorkflowFile(store, projectRoot);
-        const folder = level === 5 ? workflowMilestonePath(turn.goal, milestoneId(sessionId, promptIndex)) : undefined;
-        const content = buildOrchestrationContent(level, folder)!;
+        const { milestone, notice } = level === 5
+          ? selectMilestoneForTurn(projectRoot, sessionId, identity, turn.goal)
+          : {};
+        if (level === 5 && !milestone) {
+          finishOrchestrationOffer(projectRoot, sessionId, offer, 'skip');
+          return undefined;
+        }
+        const content = buildOrchestrationContent(level, milestone?.path, milestone?.phase, notice)!;
         const outcome = await withReleasedStoreLockV1(store, () => runOrchestrationPopup(terminal, content));
         const basePrompt = outcome === 'agree' || outcome === 'timeout' ? content.basePrompt : undefined;
-        return finishOrchestrationOffer(projectRoot, sessionId, offer, outcome, basePrompt) ? basePrompt : undefined;
+        return finishOrchestrationOffer(projectRoot, sessionId, offer, outcome, basePrompt, milestone) ? basePrompt : undefined;
       } catch (error) {
         finishOrchestrationOffer(projectRoot, sessionId, offer);
         throw error;

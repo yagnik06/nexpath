@@ -69,7 +69,7 @@ import { buildPromptEnhancementSettingsControlV1 } from '../shared/pe-settings-c
 import { effectiveWorkflowLevel, getUserDepthLevel } from '../../store/user-depth-level.js';
 import { observeWorkflowTurn } from '../../decision-session/workflow-learner.js';
 import { maybeShowLearnedCard } from '../shared/workflow-learned-card.js';
-import { runWorkflowOrchestrationAtStop } from '../../workflow-orchestration/stop-delivery.js';
+import { captureWorkflowMilestoneDirectiveAtStop, runWorkflowOrchestrationAtStop } from '../../workflow-orchestration/stop-delivery.js';
 
 /**
  * nexpath stop — Claude Code Stop hook handler.
@@ -540,6 +540,15 @@ export async function runStop(
     return { outcome: 'loop_guard' };
   }
 
+  const workflowTurn = {
+    projectRoot: payload.cwd,
+    sessionId: payload.session_id ?? mgr.current.sessionId,
+    promptIndex: mgr.current.promptCount,
+    captureSessionId: mgr.current.sessionId,
+    goal: mgr.current.promptHistory.at(-1)?.text ?? '',
+  };
+  if (workflowLaunch) captureWorkflowMilestoneDirectiveAtStop(store, workflowTurn);
+
   // Feature 1: Continuous learning & ingestion on turn completion
   try {
     const recent = getRecentPrompts(store, payload.cwd, 1);
@@ -774,12 +783,7 @@ export async function runStop(
       }
       if (workflowLaunch) {
         try {
-          const basePrompt = await workflowLaunch(store, {
-            projectRoot: payload.cwd,
-            sessionId: payload.session_id ?? mgr.current.sessionId,
-            promptIndex: mgr.current.promptCount,
-            goal: mgr.current.promptHistory.at(-1)?.text ?? '',
-          });
+          const basePrompt = await workflowLaunch(store, workflowTurn);
           if (basePrompt) return { outcome: 'blocked', reason: basePrompt };
         } catch {
           // Workflow guidance must fail open without changing the existing Stop flow.
