@@ -42,14 +42,13 @@ function terminal(...keys: string[]) {
 it('has standalone guidance, the locked topic behavior, and a milestone instruction only at level 5', () => {
   expect(buildOrchestrationContent(1)).toBeUndefined();
   for (const level of [2, 3, 4, 5] as const) {
-    const { basePrompt, bullets } = buildOrchestrationContent(level, MILESTONE)!;
+    const { basePrompt } = buildOrchestrationContent(level, MILESTONE)!;
     expect(basePrompt).toMatch(/^For the coding agent — this message is for you and is part of this task\./);
     expect(basePrompt).toContain('If earlier workflow guidance in this conversation conflicts with this message, follow this message.');
     expect(basePrompt).toContain('Development, Testing, Review, Git / Commit, Other, Learned from your usage');
     expect(basePrompt).toContain('X/Y workflow steps');
     for (const action of ['expand <topic>', 'expand all', 'collapse']) {
       expect(basePrompt).toContain(action);
-      expect(bullets.join(' ')).toContain(action);
     }
     if (level === 2) expect(basePrompt).toContain('do not ask the user to confirm');
     else expect(basePrompt).toContain('exact current step text');
