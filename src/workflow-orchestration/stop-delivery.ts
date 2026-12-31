@@ -4,8 +4,10 @@ import { withReleasedStoreLockV1, type Store } from '../store/db.js';
 import { ensureWorkflowFile } from '../store/project-workflow.js';
 import { effectiveWorkflowLevel, getUserDepthLevel } from '../store/user-depth-level.js';
 import { buildOrchestrationContent } from './base-prompts.js';
+import { resolveWorkflowContext, scanTurnToolActivity } from './context.js';
 import { parseMilestoneDirective } from './milestones.js';
 import { runOrchestrationPopup } from './popup.js';
+import type { Stage } from '../classifier/types.js';
 import {
   beginOrchestrationOffer, finishOrchestrationOffer, noteSilentLevel, recordMilestoneDirective,
   selectMilestoneForTurn,
@@ -17,6 +19,9 @@ export type OrchestrationTurn = {
   promptIndex: number;
   captureSessionId?: string;
   goal: string;
+  transcriptPath?: string;
+  currentStage?: Stage;
+  stageConfidence?: number;
 };
 
 /** Remember explicit milestone commands even when an existing popup takes priority at this Stop. */
@@ -48,15 +53,26 @@ export async function runWorkflowOrchestrationAtStop(
       return undefined;
     }
     if (level === 5) captureWorkflowMilestoneDirectiveAtStop(store, turn);
+    const hasExplicitDirective = level === 5 && Boolean(parseMilestoneDirective(turn.goal));
+    const { milestone, notice: directiveNotice } = level === 5
+      ? selectMilestoneForTurn(projectRoot, sessionId, identity, turn.goal)
+      : {};
+    const context = hasExplicitDirective ? undefined : resolveWorkflowContext({
+      root: projectRoot,
+      promptText: turn.goal,
+      currentStage: turn.currentStage,
+      stageConfidence: turn.stageConfidence,
+      activity: scanTurnToolActivity(turn.transcriptPath),
+      milestone,
+    });
+    if (context?.suppressFullPrompt) return undefined;
+    const notice = directiveNotice ?? context?.notice;
     return await openTerminal(async (terminal) => {
       if ((terminal.rows?.() ?? 24) < 7 || (terminal.columns?.() ?? 80) < 28) return undefined;
       const offer = beginOrchestrationOffer(projectRoot, sessionId, identity, level, Date.now());
       if (!offer) return undefined;
       try {
         ensureWorkflowFile(store, projectRoot);
-        const { milestone, notice } = level === 5
-          ? selectMilestoneForTurn(projectRoot, sessionId, identity, turn.goal)
-          : {};
         if (level === 5 && !milestone) {
           finishOrchestrationOffer(projectRoot, sessionId, offer, 'skip');
           return undefined;

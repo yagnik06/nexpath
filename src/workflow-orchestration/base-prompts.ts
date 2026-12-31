@@ -93,7 +93,7 @@ export function buildOrchestrationContent(
       `The milestone in \`${milestonePath}\` is finished. Leave its files and application code unchanged. Do not start another milestone automatically. The user can say \`start milestone: <goal>\` to start planning a new milestone.`);
     reviewBullets.splice(0, reviewBullets.length, 'Milestone finished. Start another explicitly with `start milestone: <goal>`.');
   }
-  if (level === 5 && milestoneNotice) {
+  if (milestoneNotice) {
     workflowRules.unshift(`Tell the user: ${milestoneNotice}`);
     reviewBullets.unshift(milestoneNotice);
   }

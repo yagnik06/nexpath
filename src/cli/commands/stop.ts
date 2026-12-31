@@ -546,6 +546,9 @@ export async function runStop(
     promptIndex: mgr.current.promptCount,
     captureSessionId: mgr.current.sessionId,
     goal: mgr.current.promptHistory.at(-1)?.text ?? '',
+    transcriptPath: payload.transcript_path,
+    currentStage: mgr.current.currentStage,
+    stageConfidence: mgr.current.stageConfidence,
   };
   if (workflowLaunch) captureWorkflowMilestoneDirectiveAtStop(store, workflowTurn);
 
