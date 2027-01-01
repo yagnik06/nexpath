@@ -50,20 +50,26 @@ export function routeSectionsAndCompose(
   const contextAndConstraintsLines: string[] = [];
   const riskSafetyLines: string[] = [];
   const projectFactsLines: string[] = [];
+  const historicalNotesLines: string[] = [];
 
   // Workspace lines always go to Tier 2 (Project facts)
   for (const wl of workspaceLines) {
     projectFactsLines.push(wl);
   }
 
-  // Route facts into Tier 1 or Tier 2
+  // Route facts into Tier 1, Tier 2, or optional historical notes
   for (const item of allocatedFacts) {
     const kind = item.fact.kind;
     const contentLower = item.fact.content.toLowerCase();
     const line = item.formattedLine;
 
+    // Raw MemOS recall stays separate from mandatory Project facts so an old
+    // historical turn or question is never merged into a binding/locked decision.
+    if (kind === 'memos_recall') {
+      historicalNotesLines.push(line);
+    }
     // Failures, pattern alerts, and safety-critical items route to Tier 1: Risk, safety and confirmation
-    if (
+    else if (
       kind === 'failure' ||
       kind === 'pattern_alert' ||
       contentLower.includes('risk') ||
@@ -119,6 +125,18 @@ export function routeSectionsAndCompose(
       title: 'Project facts',
       lines: projectFactsLines,
       isMandatorySurvivorSection: true, // Compulsory Grounding Rule
+    });
+  }
+
+  // --------------------------------------------------------------------------
+  // Optional historical notes (non-mandatory, never mixed with locked rules)
+  // --------------------------------------------------------------------------
+  if (historicalNotesLines.length > 0) {
+    sections.push({
+      id: 'historical_session_notes',
+      title: 'Historical session notes (unverified)',
+      lines: historicalNotesLines,
+      isMandatorySurvivorSection: false,
     });
   }
 

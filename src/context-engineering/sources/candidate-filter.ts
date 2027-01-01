@@ -20,6 +20,7 @@ import { wordSimilarity } from '../ingestion/decision-chainer.js';
 import { words as unicodeWords } from '../core/unicode-text.js';
 import { MULTILINGUAL_STOP_WORDS } from '../core/filler-words.js';
 import { extractIdentities } from '../ingestion/fact-extractor.js';
+import { conflictsWithActiveResourceConstraint } from '../core/resource-constraint.js';
 import { type SourceCandidate, type SourceName, type SourceRunResult } from './source-driver.js';
 
 const KIND_BY_SOURCE: Record<SourceName, ContextMemoryKind> = {
@@ -69,9 +70,13 @@ export function selectCandidates(
   for (const c of run?.candidates ?? []) if (c.mapRowId !== undefined && mapIds.has(c.mapRowId)) meaningMatchedIds.add(c.mapRowId);
   const keptTexts: string[] = [];
 
+  const activeMapTexts = mapRows.filter((r) => r.id >= 0 && r.active === 1).map((r) => r.content);
   const ordered = [...(run?.candidates ?? [])].filter((c) => c.mapRowId === undefined).sort((a, b) => b.score - a.score);
   ordered.forEach((candidate, index) => {
-    if (matchesReplacedDecision(candidate.text, mapRows, replacedRows)) {
+    if (
+      matchesReplacedDecision(candidate.text, mapRows, replacedRows) ||
+      (candidate.source === 'memos' && conflictsWithActiveResourceConstraint(candidate.text, activeMapTexts))
+    ) {
       droppedReplaced++;
       return;
     }

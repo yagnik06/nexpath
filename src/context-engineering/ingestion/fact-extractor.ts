@@ -13,6 +13,7 @@
 
 import { createHash } from 'node:crypto';
 import { normalizeText, phrase, literal, letterCount, splitSentences as splitUnicodeSentences } from '../core/unicode-text.js';
+import { hasExplicitResourceUpdate } from '../core/resource-constraint.js';
 import type {
   ContextMemoryKind,
   ContextIdentity,
@@ -172,14 +173,15 @@ export function extractFacts(input: FactExtractionInput): ExtractedFact[] {
   // A prompt can carry both a goal and a decision ("I want X. Final decision: Y").
   // Each locked sentence becomes its own rule so it can be superseded later;
   // the rest of the prompt is still checked for intent.
-  const lockSentences = splitSentences(trimmedPrompt).filter(
+  const promptSentences = splitSentences(trimmedPrompt);
+  const lockSentences = promptSentences.filter(
     (s) => hasLockWord(EXPLICIT_LOCK_REGEX, s) && !isQuestion(s)
   );
   if (lockSentences.length > 0) {
     for (const sentence of lockSentences) {
       facts.push(buildFact(projectRoot, 'rule', sentence, sentence, extractIdentities(sentence)));
     }
-    const remainder = splitSentences(trimmedPrompt)
+    const remainder = promptSentences
       .filter((s) => !lockSentences.includes(s))
       .join(' ');
     if (remainder && matchesAny(remainder, INTENT_PATTERNS)) {
@@ -192,6 +194,23 @@ export function extractFacts(input: FactExtractionInput): ExtractedFact[] {
     // Explicit user lock command (e.g. "Lock this requirement: ...")
     const identities = extractIdentities(trimmedPrompt);
     facts.push(buildFact(projectRoot, 'rule', trimmedPrompt, trimmedPrompt, identities));
+  }
+
+  // 1b. Explicit resource-scoped capacity/limit updates in non-question prompt
+  //     sentences (e.g. "now 600 gb space available", "15 gb disk limit lifted").
+  //     Stored as unlocked rule facts (confidence 0.85) so they can supersede
+  //     stale constraints on the SAME resource without auto-locking prose.
+  const lockSentenceSet = new Set(lockSentences);
+  for (const rawSentence of promptSentences) {
+    if (lockSentenceSet.has(rawSentence)) continue;
+    const cleaned = rawSentence.replace(/^\s*=>\s*/, '').trim();
+    if (!cleaned || isQuestion(cleaned)) continue;
+    if (!hasExplicitResourceUpdate(cleaned)) continue;
+    const fact = buildFact(projectRoot, 'rule', cleaned, rawSentence, extractIdentities(cleaned));
+    facts.push({
+      ...fact,
+      confidence: Math.max(fact.confidence, 0.85),
+    });
   }
 
   // 2. Inspect Assistant Response for RULE and FAILURE facts.

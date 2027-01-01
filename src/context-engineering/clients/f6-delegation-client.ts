@@ -40,7 +40,7 @@ export function formatEnhancementChatMessages(
   const systemMessage: LocalChatMessage = {
     role: 'system',
     content:
-      'You are an expert context-engineering prompt enhancer. Your task is to refine and synthesize the developer prompt by incorporating the relevant project constraints, architecture rules, and grounding facts provided. Output only the final clean prompt text without any synthetic tag markers (e.g. do not output @file: or @rule: tags).',
+      'You are an expert context-engineering prompt enhancer. Your task is to refine and synthesize the developer prompt by incorporating the relevant project constraints, architecture rules, and grounding facts provided. Treat any "Historical session notes (unverified)" section strictly as background context — never state it as a current locked decision or let it override "Context and constraints" or "Project facts". Output only the final clean prompt text without any synthetic tag markers (e.g. do not output @file: or @rule: tags).',
   };
 
   const userMessage: LocalChatMessage = {

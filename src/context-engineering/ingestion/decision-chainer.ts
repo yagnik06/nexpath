@@ -20,6 +20,7 @@ import { extractFacts, type FactExtractionInput, type ExtractedFact } from './fa
 import { normalizeProjectId } from '../core/project-scope.js';
 import { words as unicodeWords } from '../core/unicode-text.js';
 import { MULTILINGUAL_STOP_WORDS } from '../core/filler-words.js';
+import { isSameResourceOverride } from '../core/resource-constraint.js';
 
 export interface IngestionResult {
   insertedCount: number;
@@ -56,13 +57,17 @@ export function ingestExtractedFacts(store: Store, projectRootIn: string, facts:
   const activeMemory = getActiveContextMemory(store, projectRoot);
 
   for (const fact of facts) {
-    // 1. Find active rows this fact replaces: same key, same symbol, or same
-    //    file with similar wording. Sharing only a file is not enough, and an
-    //    unlocked fact never replaces a locked one.
+    // 1. Find active rows this fact replaces: same key, same symbol, same file
+    //    with similar wording, or an explicit same-resource capacity override/lift
+    //    (e.g. disk_space 15 GB limit -> 600 GB available / lifted). Sharing only a
+    //    file is not enough, and an unlocked fact never replaces a locked one
+    //    UNLESS it explicitly overrides the exact same resource bucket.
     const conflictingOlderRows = activeMemory.filter((row) => {
       if (row.kind !== fact.kind) return false;
       if (row.content === fact.content) return false;
-      if (row.locked === 1 && !fact.locked) return false;
+      if (row.locked === 1 && !fact.locked) {
+        return fact.kind === 'rule' && isSameResourceOverride(row.content, fact.content);
+      }
       return isSameTopic(row, fact);
     });
 
@@ -108,6 +113,7 @@ const STOP_WORDS = new Set([
 function isSameTopic(row: ContextMemoryRow, fact: ExtractedFact): boolean {
   if (row.key === fact.key) return true;
   if (fact.kind !== 'rule') return false;
+  if (isSameResourceOverride(row.content, fact.content)) return true;
 
   const rowIds = row.identities ?? [];
   const factIds = fact.identities ?? [];
