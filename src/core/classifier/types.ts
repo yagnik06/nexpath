@@ -115,6 +115,12 @@ export interface SessionState {
    */
   lastPromptEnhancementPromptIndex?: number;
   /**
+   * Monotonic prompt counter across the entire chat session (never reset by `resetTaskBoundary`).
+   * Used strictly by advisory/PE popup cooldown checks so a task shift never wipes an active cooldown.
+   * Absent on legacy persisted state — callers fall back to `promptCount`.
+   */
+  cooldownPromptCount?: number;
+  /**
    * Count of advisories that have actually fired (passed Stage 2) this session.
    * Checked against profile-aware cap before Stage 2 runs.
    * Optional for backward compatibility with existing persisted state — read as 0 when absent.
@@ -160,6 +166,12 @@ export interface SessionState {
    * mode is first seen. Optional for backward compatibility with existing persisted state.
    */
   currentAgentMode?: string;
+  /** Desktop/host chat session id when isolated per chat tab (`chat_session_states`). */
+  hostSessionId?: string;
+  /** SQLite `prompts.id` where the current task started; pre-boundary prompts stay excluded from task grounding. */
+  taskBoundaryPromptId?: number;
+  /** Unix ms timestamp when the current task started; scopes ephemeral turn-level Feature 1 alerts. */
+  taskBoundaryAtMs?: number;
 }
 
 // ── User nature / mood / depth (item 9) ───────────────────────────────────────

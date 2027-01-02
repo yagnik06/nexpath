@@ -138,6 +138,35 @@ const TEST_TALLY_REGEX = /\b\d+\s*(?:of|\/)\s*\d+\b.*\b(?:pass|fail|check|test)/
 /** Longer sentences are explanations, not crisp facts. */
 const MAX_REPLY_FACT_CHARS = 400;
 
+/**
+ * Assistant replies that are presenting a fake PE demo/mockup or echoing a PE popup
+ * must never be ingested as real locked project decisions or failure history.
+ */
+const DEMO_OR_PE_REPLY_MARKERS = [
+  /◆\s*NEXPATH\s+CLI\s*·\s*Prompt\s+enhancement/i,
+  /\bMy original request\s*\(verbatim\)\s*:/i,
+  /\b(?:here'?s|here is)\s+a\s+(?:sample\s+)?demo\b/i,
+  /\bthis\s+is\s+a\s+(?:design\s+)?mockup\b/i,
+  /\bContext and constraints\s*:[\s\S]{0,600}\bProject facts\s*:/i,
+  /\bContext and constraints\s*:[\s\S]{0,600}\bRisk,\s*safety and confirmation\s*:/i,
+];
+
+/** Terminal box-drawing / block chars scraped from TUI panes (OpenCode/Desktop). */
+const TUI_BOX_CHARS_RE = /[│┃├└┌┐┘┼┴┬█▄▀]/;
+
+/** Transient provider/CLI error banners captured from terminal panes. */
+const TUI_ERROR_BANNER_RE = /\b(?:Free usage limit reached|Model\s+\S+\s+has been deprecated)\b/i;
+
+/** TUI chrome prefixes stripped before sentence extraction. */
+const TUI_LINE_PREFIX_RE = /^(?:[+•·]\s*)?(?:\d+\s+commands?(?:,\s*\d+\s+(?:edits?|thoughts?|reads?))+|\d+\s+thoughts?|Build\s*·\s*[^\n]+?tok\/s|Copied to clipboard(?:\s+x)?|Details:\s+https?:\/\/opencode\.ai\/\S+|\S+\s+\(fork\s*#\d+\)\s*\+?)\s*/i;
+
+/** PE popup section headings / agent metadata that should not become locked project rules. */
+const QUOTED_PE_SENTENCE_RE = /\b(?:Context and constraints|Project facts|Risk,\s*safety and confirmation|My original request\s*\(verbatim\))\s*:/i;
+
+function isDemoOrQuotedPeReply(reply: string): boolean {
+  return DEMO_OR_PE_REPLY_MARKERS.some((re) => re.test(reply));
+}
+
 const QUESTION_PREFIXES = [
   /^(how|what|why|when|where|which|who|can\s+we|could\s+we|is\s+there|are\s+we|should\s+we|do\s+we|does\s+it)\b/i,
 ];
@@ -195,23 +224,31 @@ export function extractFacts(input: FactExtractionInput): ExtractedFact[] {
   }
 
   // 2. Inspect Assistant Response for RULE and FAILURE facts.
-  //    Replies are long markdown: read them as plain sentences (no code blocks, tables or
-  //    markers, wrapped lines re-joined) and keep only clear decisions and real errors, so
-  //    explanations, summaries and half-sentences never become project memory.
-  for (const sentence of replyToSentences(assistantResponse)) {
-    if (isQuestion(sentence) || sentence.length > MAX_REPLY_FACT_CHARS) continue;
+  //    Replies are long markdown: skip fake PE demos / mockups / quoted PE popups, read the
+  //    rest as plain sentences (no code blocks, tables, TUI borders or error banners, wrapped
+  //    lines re-joined), and keep only clear decisions and real errors.
+  if (!isDemoOrQuotedPeReply(assistantResponse)) {
+    for (const sentence of replyToSentences(assistantResponse)) {
+      if (
+        isQuestion(sentence)
+        || sentence.length > MAX_REPLY_FACT_CHARS
+        || TUI_BOX_CHARS_RE.test(sentence)
+        || TUI_ERROR_BANNER_RE.test(sentence)
+        || QUOTED_PE_SENTENCE_RE.test(sentence)
+      ) continue;
 
-    const identities = extractIdentities(sentence);
+      const identities = extractIdentities(sentence);
 
-    // A. FAILURE facts: an actual error, crash or root cause, not a test tally.
-    if (REPLY_FAILURE_REGEX.test(sentence) && !TEST_TALLY_REGEX.test(sentence)) {
-      facts.push(buildFact(projectRoot, 'failure', sentence, undefined, identities));
-      continue;
-    }
+      // A. FAILURE facts: an actual error, crash or root cause, not a test tally.
+      if (REPLY_FAILURE_REGEX.test(sentence) && !TEST_TALLY_REGEX.test(sentence)) {
+        facts.push(buildFact(projectRoot, 'failure', sentence, undefined, identities));
+        continue;
+      }
 
-    // B. RULE facts: only explicit decision wording.
-    if (hasLockWord(EXPLICIT_LOCK_REGEX, sentence) || REPLY_RULE_REGEX.test(sentence) || REPLY_DECISION_LABEL_REGEX.test(sentence)) {
-      facts.push(buildFact(projectRoot, 'rule', sentence, undefined, identities));
+      // B. RULE facts: only explicit decision wording.
+      if (hasLockWord(EXPLICIT_LOCK_REGEX, sentence) || REPLY_RULE_REGEX.test(sentence) || REPLY_DECISION_LABEL_REGEX.test(sentence)) {
+        facts.push(buildFact(projectRoot, 'rule', sentence, undefined, identities));
+      }
     }
   }
 
@@ -405,12 +442,17 @@ export function replyToSentences(reply: string): string[] {
       continue;
     }
     if (inFence) continue;
-    if (line === '' || line.startsWith('|') || /^[-*_]{3,}$/.test(line)) {
+    if (line === '' || line.startsWith('|') || /^[-*_]{3,}$/.test(line) || TUI_BOX_CHARS_RE.test(line) || TUI_ERROR_BANNER_RE.test(line)) {
+      flush();
+      continue;
+    }
+    const cleaned = stripMarkdown(line).replace(TUI_LINE_PREFIX_RE, '').trim();
+    if (!cleaned) {
       flush();
       continue;
     }
     if (/^(#{1,6}\s|[-*+•]\s|\d+[.)]\s|>)/.test(line)) flush();
-    current.push(stripMarkdown(line));
+    current.push(cleaned);
   }
   flush();
 

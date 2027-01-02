@@ -112,13 +112,22 @@ export function rankAndAllocateBudget(
     // Relevance gate: confidence and recency alone must not pull a fact into an
     // unrelated prompt. A fact needs shared words, or a link to the active/recent
     // files when the prompt is an actual task ("fix this bug"), not chat ("hello").
-    // Pattern alerts are exempt so unfinished work is still surfaced.
+    // Recent modified files unlock the gate only when no active file is focused, so
+    // switching to a new task's file does not keep dragging the old file's rules.
     // v1(a): MemOS / OpenClaw lines pass the same gate (2026-11-03 40-prompt run: MemOS scores
     // are relative — its best hit always scores 1.0 — so "what is the capital of France" still
     // got a "match"). Code lines are exempt: they come from code names in the prompt itself.
-    const linkedToWorkingFiles = breakdown.fileProximity > 0 && taskType !== 'general';
+    const linkedToWorkingFiles =
+      taskType !== 'general'
+      && (breakdown.fileProximity >= 1.0 || (!context?.activeFilePath && breakdown.fileProximity > 0));
     let foundByMeaningOnly = false;
-    if (fact.kind !== 'code_context' && fact.kind !== 'pattern_alert' && !linkedToWorkingFiles && !sharesMeaningfulWord(promptTokens, fact, commonStems, promptCodeNames)) {
+    const exemptByRecall = options?.allowCrossTaskRecall === true;
+    if (
+      fact.kind !== 'code_context'
+      && !exemptByRecall
+      && !linkedToWorkingFiles
+      && !sharesMeaningfulWord(promptTokens, fact, commonStems, promptCodeNames, context, options?.allowCrossTaskRecall)
+    ) {
       if (!options?.meaningMatchedIds?.has(fact.id)) continue;
       foundByMeaningOnly = true; // leftover lines only: V1's own choice never changes
     }
@@ -349,7 +358,12 @@ const RELEVANCE_STOP_WORDS = new Set([
   'this', 'that', 'with', 'from', 'by', 'at', 'as', 'we', 'you', 'my', 'our', 'please',
   'can', 'do', 'does', 'how', 'what', 'why', 'now', 'use', 'uses', 'not', 'no', 'all', 'only',
   'also', 'into', 'out', 'new', 'add', 'fix', 'make', 'update', 'change', 'create', 'implement',
-  'keep', 'get', 'set', 'run', 'show', 'write', 'need', 'want', 'should', 'must', 'stays',
+  'keep', 'get', 'set', 'run', 'show', 'write', 'need', 'want', 'should', 'must', 'stay', 'stays',
+  'handle', 'handles', 'handled', 'handling', 'verify', 'check', 'checks', 'checked',
+  'valid', 'validate', 'validation', 'error', 'errors', 'input', 'inputs', 'output', 'outputs',
+  'data', 'payload', 'edge', 'case', 'cases', 'type', 'types', 'file', 'files', 'module',
+  'service', 'logic', 'helper', 'helpers', 'util', 'utils', 'function', 'method', 'class',
+  'test', 'tests', 'testing', 'endpoint', 'route', 'handler',
   'rule', 'intent', 'failure', 'alert', 'lock', 'locked', 'design', 'final', 'decision',
   'requirement', 'settled',
   // Folder names that appear in almost every path; sharing them says nothing about the topic.
@@ -360,21 +374,82 @@ const RELEVANCE_STOP_WORDS = new Set([
   ...MULTILINGUAL_STOP_WORDS,
 ]);
 
+// Exact-token stopwords (never stemmed) so pronouns/prepositions like "them" or "her" are dropped
+// without blocking domain words that share a naive stem ("theme" -> "them", "hero" -> "her").
+const EXACT_STOP_WORDS = new Set([
+  'they', 'them', 'their', 'theirs', 'he', 'him', 'his', 'she', 'her', 'hers',
+  'us', 'your', 'yours', 'its', 'who', 'whom', 'whose', 'which', 'where', 'when',
+  'under', 'over', 'after', 'before', 'between', 'within', 'without', 'during',
+  'every', 'each', 'both', 'other', 'another', 'same', 'different', 'old', 'clean', 'modular',
+]);
+
+function moduleFolderKey(filePath: string): string | undefined {
+  const parts = filePath.replace(/\\/g, '/').split('/').filter(Boolean);
+  if (parts.length <= 1) return undefined;
+  const dirs = parts.slice(0, -1).filter((p) => !['src', 'lib', 'app', 'packages', 'dist'].includes(p));
+  return dirs.length > 0 ? dirs[0] : undefined;
+}
+
+function isStopWordToken(token: string): boolean {
+  return EXACT_STOP_WORDS.has(token) || RELEVANCE_STOP_WORDS.has(token) || RELEVANCE_STOP_WORDS.has(stem(token));
+}
+
+function extractFactPaths(fact: ContextMemoryRow): string[] {
+  const paths = (fact.identities ?? [])
+    .map((id) => id.file)
+    .filter((f): f is string => Boolean(f));
+  if (paths.length > 0) return paths;
+  const inline = fact.content.match(/\b(?:src|lib|app|packages|components|pages|routes|services|styles|utils)\/[a-z0-9_./-]+\.[a-z0-9]+\b/gi) ?? [];
+  return inline;
+}
+
+function isCrossModuleFileFact(fact: ContextMemoryRow, context?: WorkspaceContext): boolean {
+  if (!context?.activeFilePath) return false;
+  const activeDir = moduleFolderKey(context.activeFilePath.toLowerCase());
+  if (!activeDir) return false;
+  const factDirs = extractFactPaths(fact)
+    .map((f) => moduleFolderKey(f.toLowerCase()))
+    .filter((d): d is string => Boolean(d));
+  return factDirs.length > 0 && !factDirs.includes(activeDir);
+}
+
+function promptMentionsFactIdentity(promptTokens: Set<string>, fact: ContextMemoryRow): boolean {
+  if (!fact.identities?.length) return false;
+  for (const id of fact.identities) {
+    if (id.symbol && promptTokens.has(id.symbol.toLowerCase())) return true;
+    if (id.file) {
+      const base = id.file.toLowerCase().split(/[\/\\]/).pop() ?? '';
+      const baseStem = base.replace(/\.[a-z0-9]+$/i, '');
+      if (base && (promptTokens.has(base) || (baseStem.length >= 3 && promptTokens.has(baseStem)))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function sharesMeaningfulWord(
   promptTokens: Set<string>,
   fact: ContextMemoryRow,
   commonStems: ReadonlySet<string> = new Set(),
-  promptCodeNames: ReadonlySet<string> = new Set()
+  promptCodeNames: ReadonlySet<string> = new Set(),
+  context?: WorkspaceContext,
+  allowCrossTaskRecall = false
 ): boolean {
   const stems = factStems(fact);
+  const matched = new Set<string>();
   for (const token of promptTokens) {
     const s = stem(token);
     // A shared code name always counts, however many facts name it; a plain word common to
     // most of the project's facts does not.
-    if (RELEVANCE_STOP_WORDS.has(token) || (commonStems.has(s) && !promptCodeNames.has(token))) continue;
-    if (stems.has(s)) return true;
+    if (isStopWordToken(token) || (commonStems.has(s) && !promptCodeNames.has(token))) continue;
+    if (stems.has(s)) matched.add(s);
   }
-  return false;
+  if (matched.size === 0) return false;
+  if (!allowCrossTaskRecall && isCrossModuleFileFact(fact, context) && !promptMentionsFactIdentity(promptTokens, fact)) {
+    return matched.size >= 2;
+  }
+  return true;
 }
 
 /**

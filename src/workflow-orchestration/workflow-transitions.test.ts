@@ -242,4 +242,40 @@ describe('evaluateWorkflowTransition — multi-turn scenarios', () => {
     expect(followUp.show).toBe(false);
     expect(followUp.reason).toBe('silent_phase');
   });
+
+  it('supports headless prepare/commit via index barrel with activity override (no JSONL, no terminal)', async () => {
+    const api = await import('./index.js');
+    const store = await openStore(':memory:');
+    try {
+      setManualLevelOverride(store, root, 3);
+      const turn = {
+        projectRoot: root,
+        sessionId: 'desktop-s1',
+        promptIndex: 1,
+        goal: 'build login page',
+        currentStage: 'implementation' as const,
+        stageConfidence: 0.9,
+        lastStageDegraded: false,
+        activity: EDIT,
+      };
+      const prepared = api.evaluateWorkflowTurn(store, turn);
+      expect(prepared.status).toBe('ready');
+      if (prepared.status !== 'ready') return;
+
+      // Releasing without outcome does not charge shown/muted state.
+      expect(api.commitWorkflowOffer(turn, prepared)).toBeUndefined();
+      expect(api.getTaskState(root, 'desktop-s1').shownForTask).toBe(false);
+
+      // Re-prepare and commit agree.
+      const prepared2 = api.evaluateWorkflowTurn(store, turn);
+      expect(prepared2.status).toBe('ready');
+      if (prepared2.status !== 'ready') return;
+      const sent = api.commitWorkflowOffer(turn, prepared2, 'agree');
+      expect(sent).toBe(prepared2.content.basePrompt);
+      expect(api.getTaskState(root, 'desktop-s1').shownForTask).toBe(true);
+      expect(api.isWorkflowOrchestrationEcho(root, sent!)).toBe(true);
+    } finally {
+      closeStore(store);
+    }
+  });
 });

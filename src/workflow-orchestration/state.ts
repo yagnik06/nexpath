@@ -24,10 +24,10 @@ export const DEFAULT_TASK_STATE: WorkflowTaskState = {
 };
 
 type TurnIdentity = { promptIndex: number; captureSessionId?: string };
-type Offer = TurnIdentity & { token: string; level: MaturityLevel; expiresAt: number };
+export type WorkflowOffer = TurnIdentity & { token: string; level: MaturityLevel; expiresAt: number };
 type SessionOrchestration = {
   handled?: TurnIdentity & { level: MaturityLevel };
-  offer?: Offer;
+  offer?: WorkflowOffer;
   echo?: { digest: string; expiresAt: number };
   milestone?: WorkflowMilestone;
   milestoneDirective?: TurnIdentity & { notice?: string };
@@ -61,7 +61,7 @@ export function saveTaskState(root: string, sessionId: string, taskState: Workfl
 
 export function beginOrchestrationOffer(
   root: string, sessionId: string, turn: TurnIdentity, level: MaturityLevel, now: number,
-): Offer | undefined {
+): WorkflowOffer | undefined {
   const sessions = read(root);
   const session = Object.hasOwn(sessions, sessionId) ? sessions[sessionId] : {};
   if (session.offer && session.offer.expiresAt > now) return undefined;
@@ -79,7 +79,7 @@ export function noteSilentLevel(root: string, sessionId: string, turn: TurnIdent
 }
 
 export function finishOrchestrationOffer(
-  root: string, sessionId: string, offer: Offer, outcome?: OrchestrationOutcome, basePrompt?: string,
+  root: string, sessionId: string, offer: WorkflowOffer, outcome?: OrchestrationOutcome, basePrompt?: string,
   milestone?: WorkflowMilestone, taskState?: WorkflowTaskState,
 ): boolean {
   const session = read(root)[sessionId];

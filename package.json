@@ -1,6 +1,6 @@
 {
   "name": "nexpath-cli",
-  "version": "0.1.58",
+  "version": "0.1.59",
   "description": "Behaviour guidance system for vibe coders using AI coding agents",
   "license": "Apache-2.0",
   "homepage": "https://github.com/hi0001234d/nexpath#readme",
@@ -37,7 +37,8 @@
   ],
   "exports": {
     ".": "./dist/cli/index.js",
-    "./context-engineering": "./dist/context-engineering/index.js"
+    "./context-engineering": "./dist/context-engineering/index.js",
+    "./workflow-orchestration": "./dist/workflow-orchestration/index.js"
   },
   "scripts": {
     "prebuild": "tsx scripts/check-build-gate.ts",

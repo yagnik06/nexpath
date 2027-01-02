@@ -125,7 +125,7 @@ export async function preparePromptEnhancement(
   context?: WorkspaceContext,
   options?: EnhancementOptions
 ): Promise<EnhancementResult> {
-  const { sections: _sections, facts: _facts, ...result } = await preparePromptEnhancementWithSections(rawPrompt, context, options);
+  const { sections: _sections, facts: _facts, stageDegraded: _stageDegraded, ...result } = await preparePromptEnhancementWithSections(rawPrompt, context, options);
   return result;
 }
 
@@ -138,7 +138,7 @@ export async function preparePromptEnhancementWithSections(
   context?: WorkspaceContext,
   options?: EnhancementOptions
 ): Promise<EnhancementResultWithSections> {
-  return withFailOpen<EnhancementResultWithSections>(
+  const out = await withFailOpen<EnhancementResultWithSections>(
     rawPrompt,
     async (signal) => {
       const startTime = performance.now();
@@ -154,6 +154,7 @@ export async function preparePromptEnhancementWithSections(
           injectedContextTags: [],
           contextTokenEstimate: 0,
           processingTimeMs: Math.max(1, Math.round(performance.now() - startTime)),
+          stageDegraded: false,
         };
       }
 
@@ -192,8 +193,18 @@ export async function preparePromptEnhancementWithSections(
           throw new Error('Enhancement aborted by signal');
         }
 
-        // 6. Query active memory facts for this project
-        const mapFacts = getActiveContextMemory(store, projectId);
+        // 6. Query active memory facts for this project and filter out stale/foreign-session
+        //    pattern alerts when not explicitly answering a prior-task summary/recall prompt.
+        const rawMapFacts = getActiveContextMemory(store, projectId);
+        const allowCrossTaskRecall = options?.allowCrossTaskRecall === true;
+        const boundaryAtMs = allowCrossTaskRecall ? undefined : context?.taskBoundaryAtMs;
+        const filterCrossTaskAlert = (fact: (typeof rawMapFacts)[number]): boolean => {
+          if (allowCrossTaskRecall || fact.kind !== 'pattern_alert') return true;
+          if (sessionId && fact.session_id && fact.session_id !== sessionId) return false;
+          if (boundaryAtMs !== undefined && fact.updated_at < boundaryAtMs) return false;
+          return true;
+        };
+        const mapFacts = rawMapFacts.filter(filterCrossTaskAlert);
         let candidateFacts = mapFacts;
         let meaningMatchedIds: ReadonlySet<number> | undefined;
 
@@ -222,7 +233,7 @@ export async function preparePromptEnhancementWithSections(
         // 8. 10-Line Budget Ranking & Deduplication
         const budgetResult = rankAndAllocateBudget(
           rawPrompt,
-          candidateFacts,
+          candidateFacts.filter(filterCrossTaskAlert),
           taskClassification.taskType,
           {
             context,
@@ -230,6 +241,7 @@ export async function preparePromptEnhancementWithSections(
             sessionId,
             maxTotalLines: 10,
             meaningMatchedIds,
+            allowCrossTaskRecall,
           }
         );
 
@@ -246,6 +258,7 @@ export async function preparePromptEnhancementWithSections(
             injectedContextTags: [],
             contextTokenEstimate: 0,
             processingTimeMs: Math.max(1, Math.round(performance.now() - startTime)),
+            stageDegraded: false,
           };
         }
 
@@ -265,6 +278,7 @@ export async function preparePromptEnhancementWithSections(
             injectedContextTags: [],
             contextTokenEstimate: 0,
             processingTimeMs: Math.max(1, Math.round(performance.now() - startTime)),
+            stageDegraded: false,
           };
         }
 
@@ -435,6 +449,7 @@ export async function preparePromptEnhancementWithSections(
             injectedContextTags: [],
             contextTokenEstimate: 0,
             processingTimeMs: Math.max(1, Math.round(performance.now() - startTime)),
+            stageDegraded: false,
           };
         }
 
@@ -475,6 +490,7 @@ export async function preparePromptEnhancementWithSections(
           processingTimeMs: Math.max(processingTimeMs, Math.round(performance.now() - startTime)),
           sections: routingResult.sections,
           facts: selectedFacts(budgetResult.allocatedLines, routingResult.sections),
+          stageDegraded: false,
         };
       } finally {
         if (shouldCloseStore) {
@@ -488,6 +504,7 @@ export async function preparePromptEnhancementWithSections(
     },
     options
   );
+  return 'stageDegraded' in out ? out : { ...out, stageDegraded: true };
 }
 
 /**

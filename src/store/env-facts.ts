@@ -231,6 +231,19 @@ export function getPromptDerivedFacts(
 }
 
 /**
+ * Invalidate the cached prompt-derived facts on task shift or session change without clearing
+ * disk-probed `env_facts` (stack, test runner, VCS, CI remain intact).
+ */
+export function clearPromptDerivedFacts(store: Store, projectRoot: string): void {
+  store.db.run(
+    `UPDATE projects SET prompt_facts = NULL, prompt_facts_detected_at = NULL, prompt_facts_at_count = NULL
+      WHERE ${PROJECT_ROOT_MATCHES}`,
+    [projectRoot],
+  );
+  saveStore(store);
+}
+
+/**
  * Is a refresh due? True when never mined, or when the threshold of NEW prompts has accumulated
  * since the last mine. ⛔ The only cost dial in this feature — one LLM call per threshold crossing,
  * per project. Owner-set at 25.

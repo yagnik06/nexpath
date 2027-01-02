@@ -33,6 +33,8 @@ export interface WorkspaceContext {
   store?: any;
   /** Active session ID (optional) */
   sessionId?: string;
+  /** Task-shift boundary timestamp (epoch ms): turn-level alerts older than this are filtered out. */
+  taskBoundaryAtMs?: number;
   /**
    * The prompt bar's privacy switch, sent by the desktop with every call (default off).
    * On: no cloud AI processes the user's data (F3, 2026-11-05). Feature 1 only rewrites on the
@@ -92,6 +94,8 @@ export interface EnhancementResultWithSections extends EnhancementResult {
   sections?: PromptSection[];
   /** The facts placed in `sections`, with what the CLI needs to hand them to Nexpath's writer. */
   facts?: Feature1SelectedFact[];
+  /** True when fail-open fallback tripped; false when the deterministic local stage classifier ran normally. */
+  stageDegraded?: boolean;
 }
 
 /** One memory fact Feature 1 selected for a prompt (CLI only; not part of the 7-field contract). */
@@ -125,6 +129,8 @@ export interface EnhancementOptions {
    * does the writing and Feature 1 only supplies memory.
    */
   skipLlmRewrite?: boolean;
+  /** Temporarily bypass task-boundary isolation for explicit prior-task summary/recall queries. */
+  allowCrossTaskRecall?: boolean;
   /** Custom F3 router client instance */
   f3Client?: any;
   /** Local model execution allowed (defaults to true) */
@@ -288,6 +294,7 @@ export interface ContextMemoryRow {
   superseded_by: number | null; // Pointer to replacement ID
   active: number; // 1 = active, 0 = inactive/superseded
   evidence: string | null;
+  session_id?: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -302,6 +309,7 @@ export interface InsertContextMemoryInput {
   locked?: boolean;
   confidence?: number;
   evidence?: string;
+  sessionId?: string;
 }
 
 export interface DeliveredItemRow {
@@ -385,6 +393,8 @@ export interface BudgetRankingOptions {
    * shares no word with the prompt may still fill a line left over after V1's own choice.
    */
   meaningMatchedIds?: ReadonlySet<number>;
+  /** When true, explicit prior-task summary/recall bypasses strict cross-module/alert isolation. */
+  allowCrossTaskRecall?: boolean;
 }
 
 export interface BudgetRankingResult {

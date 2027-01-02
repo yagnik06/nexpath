@@ -661,11 +661,12 @@ export async function runStop(
       // show nothing this turn. Continuation items (MPS-2) take a different Stop path and are NOT gated.
       const popupCooldown = resolvePromptEnhancementPopupCooldownV1(store, payload.cwd);
       const lastPopupIndex = mgr.current.lastPromptEnhancementPromptIndex ?? -1;
-      if (isPromptEnhancementPopupCooldownActiveV1(lastPopupIndex, mgr.current.promptCount, popupCooldown)) {
+      const cooldownCount = mgr.cooldownPromptCount;
+      if (isPromptEnhancementPopupCooldownActiveV1(lastPopupIndex, cooldownCount, popupCooldown)) {
         markPromptEnhancementShown(store, pendingPe.id);
         logger.debug('stop_pe_popup_cooldown', {
           cwd:              payload.cwd,
-          promptsSinceLast: mgr.current.promptCount - lastPopupIndex,
+          promptsSinceLast: cooldownCount - lastPopupIndex,
           cooldown:         popupCooldown,
         });
         decision = { kind: 'not_shown' };

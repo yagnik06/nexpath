@@ -43,6 +43,7 @@ export function upsertContextMemory(
     locked,
     confidence,
     evidence,
+    sessionId,
   } = input;
 
   const sanitizedContent = redactSecrets(content);
@@ -54,9 +55,9 @@ export function upsertContextMemory(
   store.db.run(
     `INSERT INTO context_memory (
        project_root, kind, key, content, verbatim, identities_json,
-       locked, confidence, staleness, superseded_by, active, evidence,
+       locked, confidence, staleness, superseded_by, active, evidence, session_id,
        created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 1, ?, ?, ?)
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 1, ?, ?, ?, ?)
      ON CONFLICT(project_root, kind, key) DO UPDATE SET
        content         = excluded.content,
        verbatim        = excluded.verbatim,
@@ -66,6 +67,7 @@ export function upsertContextMemory(
        active          = 1,
        superseded_by   = NULL,
        evidence        = excluded.evidence,
+       session_id      = excluded.session_id,
        updated_at      = excluded.updated_at`,
     [
       projectRoot,
@@ -77,6 +79,7 @@ export function upsertContextMemory(
       isLocked,
       conf,
       evidence ?? null,
+      sessionId ?? null,
       now,
       now,
     ]
@@ -104,7 +107,7 @@ export function getActiveContextMemory(
   let query = `
     SELECT id, project_root, kind, key, content, verbatim, identities_json,
            locked, confidence, staleness, superseded_by, active, evidence,
-           created_at, updated_at
+           created_at, updated_at, session_id
     FROM context_memory
     WHERE project_root = ? AND active = 1 AND superseded_by IS NULL
   `;
@@ -176,7 +179,7 @@ export function getContextMemoryHistory(
   let query = `
     SELECT id, project_root, kind, key, content, verbatim, identities_json,
            locked, confidence, staleness, superseded_by, active, evidence,
-           created_at, updated_at
+           created_at, updated_at, session_id
     FROM context_memory
     WHERE project_root = ?
   `;
@@ -200,7 +203,8 @@ export function getContextMemoryHistory(
 export function savePatternAlert(
   store: Store,
   projectRoot: string,
-  alert: PatternAlert
+  alert: PatternAlert,
+  sessionId?: string
 ): number {
   const filePart = alert.targetFile ? alert.targetFile.replace(/[\/\\]/g, '_') : 'global';
   const alertKey = alert.key || `alert:${alert.category}:${filePart}:${Math.abs(hashString(alert.text)).toString(36)}`;
@@ -213,6 +217,7 @@ export function savePatternAlert(
     confidence: alert.confidence,
     locked: false,
     identities: alert.targetFile ? [{ file: alert.targetFile }] : undefined,
+    sessionId,
   });
 }
 
@@ -422,6 +427,7 @@ function mapMemoryRows(values: any[][]): ContextMemoryRow[] {
     evidence: row[12] as string | null,
     created_at: row[13] as number,
     updated_at: row[14] as number,
+    session_id: (row[15] as string | null | undefined) ?? null,
   }));
 }
 

@@ -213,7 +213,7 @@ export async function runBackgroundAnalysis(
     // 4. Persist newly discovered pattern alerts
     for (const alert of result.alerts) {
       try {
-        savePatternAlert(store, projectId, alert);
+        savePatternAlert(store, projectId, alert, sessionId);
       } catch {
         // Silent catch for SQLite persistence
       }

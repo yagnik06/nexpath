@@ -34,11 +34,20 @@ export const MIN_STAGE_CHANGE_CONFIDENCE = 0.50;
 
 // ── Persistence helpers ────────────────────────────────────────────────────────
 
-function loadState(store: Store, projectRoot: string): SessionState | null {
-  const result = store.db.exec(
-    'SELECT state_json FROM session_states WHERE project_root = ?',
-    [projectRoot],
-  );
+function chatSessionConfigKey(projectRoot: string, hostSessionId: string): string {
+  return `chat_session_state:${encodeURIComponent(projectRoot)}:${encodeURIComponent(hostSessionId)}`;
+}
+
+function loadState(store: Store, projectRoot: string, hostSessionId?: string): SessionState | null {
+  const result = hostSessionId
+    ? store.db.exec(
+        'SELECT value FROM config WHERE key = ?',
+        [chatSessionConfigKey(projectRoot, hostSessionId)],
+      )
+    : store.db.exec(
+        'SELECT state_json FROM session_states WHERE project_root = ?',
+        [projectRoot],
+      );
   const row = result[0]?.values[0];
   if (!row) return null;
   try {
@@ -49,24 +58,33 @@ function loadState(store: Store, projectRoot: string): SessionState | null {
 }
 
 function saveState(store: Store, state: SessionState): void {
-  store.db.run(
-    `INSERT INTO session_states (project_root, session_id, state_json, updated_at)
-     VALUES (?, ?, ?, ?)
-     ON CONFLICT(project_root) DO UPDATE SET
-       session_id = excluded.session_id,
-       state_json = excluded.state_json,
-       updated_at = excluded.updated_at`,
-    [state.projectRoot, state.sessionId, JSON.stringify(state), Date.now()],
-  );
+  if (state.hostSessionId) {
+    store.db.run(
+      `INSERT INTO config (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      [chatSessionConfigKey(state.projectRoot, state.hostSessionId), JSON.stringify(state)],
+    );
+  } else {
+    store.db.run(
+      `INSERT INTO session_states (project_root, session_id, state_json, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(project_root) DO UPDATE SET
+         session_id = excluded.session_id,
+         state_json = excluded.state_json,
+         updated_at = excluded.updated_at`,
+      [state.projectRoot, state.sessionId, JSON.stringify(state), Date.now()],
+    );
+  }
   saveStore(store);
 }
 
 // ── Factory ────────────────────────────────────────────────────────────────────
 
-function newSession(projectRoot: string, now: number): SessionState {
+function newSession(projectRoot: string, now: number, hostSessionId?: string): SessionState {
   return {
     sessionId:              randomUUID(),
     projectRoot,
+    ...(hostSessionId ? { hostSessionId } : {}),
     startedAt:              now,
     lastPromptAt:           now,
     currentStage:           'idea',
@@ -84,6 +102,7 @@ function newSession(projectRoot: string, now: number): SessionState {
     lastInjectedPrompt:           null,
     lastAdvisoryPromptIndex:      -1,
     lastPromptEnhancementPromptIndex: -1,
+    cooldownPromptCount:          0,
     advisoryCount:                0,
     shownAdvisoryKeys:            [],
     shownPopupCount:              0,
@@ -105,6 +124,11 @@ export class SessionStateManager {
 
   get current(): Readonly<SessionState> {
     return this.state;
+  }
+
+  /** Monotonic prompt counter across task-boundary resets (used by cooldown gates). */
+  get cooldownPromptCount(): number {
+    return this.state.cooldownPromptCount ?? this.state.promptCount;
   }
 
   /**
@@ -155,17 +179,18 @@ export class SessionStateManager {
     store: Store,
     projectRoot: string,
     now = Date.now(),
-    { endPreviousSession = true }: { endPreviousSession?: boolean } = {},
+    { endPreviousSession = true, hostSessionId }: { endPreviousSession?: boolean; hostSessionId?: string } = {},
   ): SessionStateManager {
-    const persisted = loadState(store, projectRoot);
+    const persisted = loadState(store, projectRoot, hostSessionId);
     if (persisted && now - persisted.lastPromptAt < SESSION_GAP_MS) {
+      if (hostSessionId && !persisted.hostSessionId) persisted.hostSessionId = hostSessionId;
       return new SessionStateManager(persisted);
     }
     // New session after an inactivity gap — fold the ended session's observation
     // into the maturity graduation before resetting to the fresh session.
     if (persisted && endPreviousSession) this.foldEndedSessionMaturity(store, persisted, now);
     // New session — restore detected_language from projects table so it survives the gap
-    const fresh = newSession(projectRoot, now);
+    const fresh = newSession(projectRoot, now, hostSessionId);
     fresh.detectedLanguage = getProject(store, projectRoot)?.detectedLanguage ?? undefined;
     // A session boundary is where accumulated stage, history, counters and fired-event keys
     // are dropped, and until now it left no trace at all — so a run either side of one could
@@ -210,8 +235,8 @@ export class SessionStateManager {
       for (const counter of Object.values(s.signalCounters)) {
         if (counter.lastSeenAt === null) counter.windowsSinceLastSeen += 1;
       }
-      // Reset to new session in-place (keeps projectRoot, resets everything else)
-      const fresh = newSession(s.projectRoot, now);
+      // Reset to new session in-place (keeps projectRoot & hostSessionId, resets everything else)
+      const fresh = newSession(s.projectRoot, now, s.hostSessionId);
       // Restore detected_language from projects table — survives the inactivity gap
       fresh.detectedLanguage = getProject(store, s.projectRoot)?.detectedLanguage ?? undefined;
       Object.assign(s, fresh);
@@ -354,6 +379,7 @@ export class SessionStateManager {
     }
 
     // ── Advance counter ───────────────────────────────────────────────────────
+    s.cooldownPromptCount = (s.cooldownPromptCount ?? s.promptCount) + 1;
     s.promptCount   += 1;
     s.lastPromptAt   = now;
 
@@ -375,6 +401,63 @@ export class SessionStateManager {
   addAbsenceFlag(store: Store, flag: import('./types.js').AbsenceFlag): void {
     this.state.absenceFlags.push(flag);
     saveState(store, this.state);
+  }
+
+  /**
+   * Initialize the task prompt-row boundary on the first prompt of a fresh session so
+   * `getRecentPrompts(..., minPromptId)` never pulls rows from an earlier closed chat.
+   */
+  setTaskBoundaryIfUnset(store: Store, boundaryPromptId: number, boundaryAtMs = Date.now()): void {
+    if (boundaryPromptId > 0 && this.state.taskBoundaryPromptId === undefined) {
+      this.state.taskBoundaryPromptId = boundaryPromptId;
+      this.state.taskBoundaryAtMs = boundaryAtMs;
+      saveState(store, this.state);
+    }
+  }
+
+  /**
+   * Reset task-ephemeral workflow state when a developer finishes/leaves Task 1 and shifts
+   * to an unrelated Task 2, while preserving longitudinal developer profile & language.
+   */
+  resetTaskBoundary(store: Store, boundaryPromptId: number, now = Date.now()): void {
+    const s = this.state;
+    const prevStage = s.currentStage;
+    const prevPromptCount = s.promptCount;
+    const preservedProfile = s.profile;
+    const preservedMood = s.mood;
+    const preservedLanguage = s.detectedLanguage;
+    const preservedAgentMode = s.currentAgentMode;
+    const preservedSessionId = s.sessionId;
+    const preservedHostSessionId = s.hostSessionId;
+    const preservedStartedAt = s.startedAt;
+    const preservedCooldownCount = s.cooldownPromptCount ?? s.promptCount;
+    const preservedLastAdvisoryIndex = s.lastAdvisoryPromptIndex ?? -1;
+    const preservedLastPeIndex = s.lastPromptEnhancementPromptIndex ?? -1;
+
+    const fresh = newSession(s.projectRoot, now, preservedHostSessionId);
+    Object.assign(s, fresh, {
+      sessionId: preservedSessionId,
+      startedAt: preservedStartedAt,
+      profile: preservedProfile,
+      mood: preservedMood,
+      detectedLanguage: preservedLanguage,
+      currentAgentMode: preservedAgentMode,
+      cooldownPromptCount: preservedCooldownCount,
+      lastAdvisoryPromptIndex: preservedLastAdvisoryIndex,
+      lastPromptEnhancementPromptIndex: preservedLastPeIndex,
+      ...(boundaryPromptId > 0 ? { taskBoundaryPromptId: boundaryPromptId } : {}),
+      taskBoundaryAtMs: now,
+    });
+
+    logger.info('task_boundary_reset', {
+      projectRoot: s.projectRoot,
+      sessionId: s.sessionId,
+      hostSessionId: s.hostSessionId ?? null,
+      previousStage: prevStage,
+      previousPromptCount: prevPromptCount,
+      taskBoundaryPromptId: boundaryPromptId,
+    });
+    saveState(store, s);
   }
 
   /** Check whether a decision session has already fired for this key this session. */
@@ -399,7 +482,7 @@ export class SessionStateManager {
    * post-advisory cooldown gate in auto.ts suppresses rapid-fire follow-up advisories.
    */
   markAdvisoryFired(store: Store): void {
-    this.state.lastAdvisoryPromptIndex = this.state.promptCount;
+    this.state.lastAdvisoryPromptIndex = this.cooldownPromptCount;
     this.state.advisoryCount = (this.state.advisoryCount ?? 0) + 1;
     saveState(store, this.state);
   }
@@ -410,7 +493,7 @@ export class SessionStateManager {
    * prompts. Continuation items (MPS-2) do NOT call this — they are not new popups.
    */
   markPromptEnhancementPopupShown(store: Store): void {
-    this.state.lastPromptEnhancementPromptIndex = this.state.promptCount;
+    this.state.lastPromptEnhancementPromptIndex = this.cooldownPromptCount;
     saveState(store, this.state);
   }
 
