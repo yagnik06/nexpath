@@ -4,13 +4,13 @@ import { withReleasedStoreLockV1, type Store } from '../store/db.js';
 import { ensureWorkflowFile } from '../store/project-workflow.js';
 import { effectiveWorkflowLevel, getUserDepthLevel } from '../store/user-depth-level.js';
 import { buildOrchestrationContent } from './base-prompts.js';
-import { resolveWorkflowContext, scanTurnToolActivity } from './context.js';
+import { evaluateWorkflowTransition, scanTurnToolActivity } from './context.js';
 import { parseMilestoneDirective } from './milestones.js';
 import { runOrchestrationPopup } from './popup.js';
 import type { Stage } from '../classifier/types.js';
 import {
-  beginOrchestrationOffer, finishOrchestrationOffer, noteSilentLevel, recordMilestoneDirective,
-  selectMilestoneForTurn,
+  beginOrchestrationOffer, finishOrchestrationOffer, getTaskState, noteSilentLevel,
+  recordMilestoneDirective, saveTaskState, selectMilestoneForTurn, type WorkflowTaskState,
 } from './state.js';
 
 export type OrchestrationTurn = {
@@ -22,6 +22,9 @@ export type OrchestrationTurn = {
   transcriptPath?: string;
   currentStage?: Stage;
   stageConfidence?: number;
+  lastStageDegraded?: boolean;
+  /** Optional hook for future task-shift detection integration. */
+  taskShifted?: boolean;
 };
 
 /** Remember explicit milestone commands even when an existing popup takes priority at this Stop. */
@@ -57,30 +60,62 @@ export async function runWorkflowOrchestrationAtStop(
     const { milestone, notice: directiveNotice } = level === 5
       ? selectMilestoneForTurn(projectRoot, sessionId, identity, turn.goal)
       : {};
-    const context = hasExplicitDirective ? undefined : resolveWorkflowContext({
+    const prevTask = getTaskState(projectRoot, sessionId);
+    const transition = evaluateWorkflowTransition({
       root: projectRoot,
+      promptIndex,
       promptText: turn.goal,
+      level,
+      prevTask,
       currentStage: turn.currentStage,
       stageConfidence: turn.stageConfidence,
+      lastStageDegraded: turn.lastStageDegraded,
+      taskShifted: turn.taskShifted,
+      hasExplicitDirective,
       activity: scanTurnToolActivity(turn.transcriptPath),
       milestone,
     });
-    if (context?.suppressFullPrompt) return undefined;
-    const notice = directiveNotice ?? context?.notice;
+    if (!transition.show) {
+      saveTaskState(projectRoot, sessionId, transition.nextTask);
+      return undefined;
+    }
+    const notice = directiveNotice ?? transition.notice;
     return await openTerminal(async (terminal) => {
-      if ((terminal.rows?.() ?? 24) < 7 || (terminal.columns?.() ?? 80) < 28) return undefined;
+      if ((terminal.rows?.() ?? 24) < 7 || (terminal.columns?.() ?? 80) < 28) {
+        saveTaskState(projectRoot, sessionId, transition.nextTask);
+        return undefined;
+      }
       const offer = beginOrchestrationOffer(projectRoot, sessionId, identity, level, Date.now());
       if (!offer) return undefined;
       try {
         ensureWorkflowFile(store, projectRoot);
         if (level === 5 && !milestone) {
-          finishOrchestrationOffer(projectRoot, sessionId, offer, 'skip');
+          finishOrchestrationOffer(projectRoot, sessionId, offer, 'skip', undefined, undefined, transition.nextTask);
           return undefined;
         }
         const content = buildOrchestrationContent(level, milestone?.path, milestone?.phase, notice)!;
         const outcome = await withReleasedStoreLockV1(store, () => runOrchestrationPopup(terminal, content));
         const basePrompt = outcome === 'agree' || outcome === 'timeout' ? content.basePrompt : undefined;
-        return finishOrchestrationOffer(projectRoot, sessionId, offer, outcome, basePrompt, milestone) ? basePrompt : undefined;
+        const isActivePhase = transition.nextTask.phase === 'building' || transition.nextTask.phase === 'testing';
+        const isOverride = transition.reason === 'explicit_command' || transition.reason === 'conflict';
+        const nextTask: WorkflowTaskState = outcome === 'agree' || outcome === 'timeout'
+          ? {
+            ...transition.nextTask,
+            shownForTask: isActivePhase ? true : transition.nextTask.shownForTask,
+            shownForPhase: isActivePhase ? transition.nextTask.phase as 'building' | 'testing' : transition.nextTask.shownForPhase,
+            mutedUntilNewTask: false,
+            lastPopupPromptIndex: promptIndex,
+            lastShownLevel: level,
+            pendingStage: undefined,
+          }
+          : {
+            ...transition.nextTask,
+            mutedUntilNewTask: isOverride ? transition.nextTask.mutedUntilNewTask : true,
+            lastPopupPromptIndex: promptIndex,
+            lastShownLevel: level,
+            pendingStage: undefined,
+          };
+        return finishOrchestrationOffer(projectRoot, sessionId, offer, outcome, basePrompt, milestone, nextTask) ? basePrompt : undefined;
       } catch (error) {
         finishOrchestrationOffer(projectRoot, sessionId, offer);
         throw error;

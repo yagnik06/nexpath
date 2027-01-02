@@ -112,7 +112,15 @@ it('scrolls the review body through the level-5 listing while retaining the head
 
 it('records outcomes per turn, takes a level snapshot, and recognizes only its own sent prompt', async () => {
   const store = await openStore(':memory:');
-  const turn = { projectRoot: root, sessionId: 'session', promptIndex: 3, goal: 'Add rate limit' };
+  const editTranscript = join(root, 'edit.jsonl');
+  writeFileSync(editTranscript, [
+    JSON.stringify({ type: 'user', message: { content: 'Add rate limit' } }),
+    JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Edit', input: { file_path: 'src/rate-limit.ts' } }] } }),
+  ].join('\n') + '\n');
+  const turn = {
+    projectRoot: root, sessionId: 'session', promptIndex: 3, goal: 'Add rate limit',
+    transcriptPath: editTranscript, currentStage: 'implementation' as const, stageConfidence: 0.9,
+  };
   const show = async (...keys: string[]) => runWorkflowOrchestrationAtStop(
     store, turn, async (run) => run(terminal(...keys).io),
   );
@@ -142,6 +150,7 @@ it('records outcomes per turn, takes a level snapshot, and recognizes only its o
     await expect(show('x')).resolves.toBeUndefined();
     await expect(show()).resolves.toBeUndefined();
     turn.promptIndex++;
+    turn.goal = 'nice! now build password reset';
     vi.useFakeTimers();
     const timeout = show();
     await vi.advanceTimersByTimeAsync(6000);
@@ -180,7 +189,8 @@ it('keeps Level 5 across two milestones in one chat and separates planning from 
     expect(firstPath).toContain('first-greeting-');
     expect(first).toContain('This milestone is in planning only.');
     expect(existsSync(join(root, firstPath))).toBe(false);
-    expect(pathFrom(await show('What will we test?'))).toBe(firstPath);
+    // Normal follow-up questions during planning stay silent (no duplicate popup spam).
+    expect(await show('What will we test?')).toBeUndefined();
     expect(await show('implement milestone')).toContain('missing one or more required documents');
     expect(await show('finish milestone')).toContain('This milestone is still in planning');
     expect(pathFrom(await show('start milestone: Too early'))).toBe(firstPath);
@@ -191,7 +201,8 @@ it('keeps Level 5 across two milestones in one chat and separates planning from 
     const implementedSource = 'export const greet = () => "Hello, guest!";\n';
     writeFileSync(source, implementedSource);
     expect(await show('finish milestone')).toContain('is finished');
-    expect(pathFrom(await show('What just finished?'))).toBe(firstPath);
+    // Follow-up questions after finish stay silent.
+    expect(await show('What just finished?')).toBeUndefined();
 
     closeStore(store);
     store = await openStore(dbPath);
@@ -207,8 +218,7 @@ it('keeps Level 5 across two milestones in one chat and separates planning from 
     writeAgentDocuments(secondPath, 'second');
 
     const followUp = await show('Expand Testing', 'c', 'a');
-    expect(pathFrom(followUp)).toBe(secondPath);
-    expect(followUp).toContain('planning only');
+    expect(followUp).toBeUndefined();
     expect(effectiveWorkflowLevel(getUserDepthLevel(store, root))).toBe(5);
     expect(readFileSync(source, 'utf8')).toBe(implementedSource);
     expect(readdirSync(join(root, secondPath)).sort()).toEqual([...documents].sort());
@@ -223,8 +233,15 @@ it('runs last on the normal Stop path and uses the existing block outcome withou
   try {
     const session = SessionStateManager.load(store, root);
     session.current.promptCount = 1;
+    session.current.currentStage = 'implementation';
+    session.current.stageConfidence = 0.9;
     session.setDetectedLanguage(store, undefined);
-    const payload = { cwd: root, session_id: 'agent', hook_event_name: 'Stop', stop_hook_active: false };
+    const editTranscript = join(root, 'stop-edit.jsonl');
+    writeFileSync(editTranscript, [
+      JSON.stringify({ type: 'user', message: { content: 'implement login' } }),
+      JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Edit', input: { file_path: 'src/login.ts' } }] } }),
+    ].join('\n') + '\n');
+    const payload = { cwd: root, session_id: 'agent', hook_event_name: 'Stop', stop_hook_active: false, transcript_path: editTranscript };
     const launch = vi.fn<typeof runWorkflowOrchestrationAtStop>((db, turn) =>
       runWorkflowOrchestrationAtStop(db, turn, async (run) => run(terminal('c', 'a').io)),
     );

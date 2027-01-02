@@ -64,6 +64,8 @@ export interface SessionState {
   lastPromptAt: number;         // unix ms — used for gap-based reset
   currentStage: Stage;
   stageConfidence: number;      // 0–1
+  /** True when the most recent stage classification degraded to the local offline fallback. */
+  lastStageDegraded?: boolean;
   stageConfirmedAt: number;     // prompt index when stage confidence first crossed STAGE_CONFIRM_THRESHOLD (EMA epoch marker — NOT used by AbsenceDetector)
   /**
    * Rolling count of prompts processed while currentStage has remained unchanged.

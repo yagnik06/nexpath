@@ -4,6 +4,25 @@ import type { MaturityLevel } from '../decision-session/content-template-schema.
 import type { OrchestrationOutcome } from './popup.js';
 import { applyMilestoneDirective, type MilestoneDirective, type WorkflowMilestone } from './milestones.js';
 
+export type WorkflowTaskPhase = 'idle' | 'exploring' | 'building' | 'testing' | 'done';
+
+export interface WorkflowTaskState {
+  phase: WorkflowTaskPhase;
+  shownForTask: boolean;
+  shownForPhase?: 'building' | 'testing';
+  mutedUntilNewTask: boolean;
+  lastPopupPromptIndex?: number;
+  lastShownLevel?: MaturityLevel;
+  pendingStage?: 'exploring' | 'building' | 'testing';
+  milestonePath?: string;
+}
+
+export const DEFAULT_TASK_STATE: WorkflowTaskState = {
+  phase: 'idle',
+  shownForTask: false,
+  mutedUntilNewTask: false,
+};
+
 type TurnIdentity = { promptIndex: number; captureSessionId?: string };
 type Offer = TurnIdentity & { token: string; level: MaturityLevel; expiresAt: number };
 type SessionOrchestration = {
@@ -12,6 +31,7 @@ type SessionOrchestration = {
   echo?: { digest: string; expiresAt: number };
   milestone?: WorkflowMilestone;
   milestoneDirective?: TurnIdentity & { notice?: string };
+  taskState?: WorkflowTaskState;
 };
 
 const digest = (text: string) => createHash('sha256').update(text).digest('hex');
@@ -25,6 +45,18 @@ function write(root: string, sessionId: string, value: SessionOrchestration): vo
   const state = readWorkflowState(root);
   const previous = Object.entries(read(root)).filter(([key]) => key !== sessionId).slice(-31);
   writeWorkflowState(root, { ...state, orchestration: Object.fromEntries([...previous, [sessionId, value]]) });
+}
+
+export function getTaskState(root: string, sessionId: string): WorkflowTaskState {
+  const sessions = read(root);
+  const existing = Object.hasOwn(sessions, sessionId) ? sessions[sessionId]?.taskState : undefined;
+  return existing ? { ...existing } : { ...DEFAULT_TASK_STATE };
+}
+
+export function saveTaskState(root: string, sessionId: string, taskState: WorkflowTaskState): void {
+  const sessions = read(root);
+  const session = Object.hasOwn(sessions, sessionId) ? sessions[sessionId] : {};
+  write(root, sessionId, { ...session, taskState });
 }
 
 export function beginOrchestrationOffer(
@@ -48,7 +80,7 @@ export function noteSilentLevel(root: string, sessionId: string, turn: TurnIdent
 
 export function finishOrchestrationOffer(
   root: string, sessionId: string, offer: Offer, outcome?: OrchestrationOutcome, basePrompt?: string,
-  milestone?: WorkflowMilestone,
+  milestone?: WorkflowMilestone, taskState?: WorkflowTaskState,
 ): boolean {
   const session = read(root)[sessionId];
   if (session?.offer?.token !== offer.token) return false;
@@ -58,6 +90,7 @@ export function finishOrchestrationOffer(
     next.echo = { digest: digest(basePrompt), expiresAt: Date.now() + 120_000 };
     if (!next.milestone && milestone) next.milestone = milestone;
   }
+  if (taskState) next.taskState = taskState;
   write(root, sessionId, next);
   return true;
 }

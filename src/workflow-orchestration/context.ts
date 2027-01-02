@@ -3,7 +3,11 @@ import { resolve } from 'node:path';
 import { AGENT_MODE_MISMATCH_MIN_CONFIDENCE } from '../classifier/agent-mode-mismatch.js';
 import { recommendedModeBandForStage } from '../classifier/task-mode-fit.js';
 import type { Stage } from '../classifier/types.js';
+import type { MaturityLevel } from '../decision-session/content-template-schema.js';
 import type { WorkflowMilestone } from './milestones.js';
+import type { WorkflowTaskPhase, WorkflowTaskState } from './state.js';
+
+export const WORKFLOW_POPUP_COOLDOWN_TURNS = 2;
 
 const DOCUMENTS = ['spec.md', 'implementation.md', 'test-plan.md'] as const;
 const MAX_TRANSCRIPT_TAIL_BYTES = 64 * 1024;
@@ -245,4 +249,291 @@ export function resolveWorkflowContext(input: {
       : undefined;
 
   return { band, conflict: false, suppressFullPrompt: notice ? false : suppressFullPrompt, notice };
+}
+
+export type WorkflowTransitionReason =
+  | 'explicit_command'
+  | 'conflict'
+  | 'level_change'
+  | 'milestone_done_hint'
+  | 'task_start'
+  | 'phase_shift'
+  | 'silent_phase'
+  | 'already_shown'
+  | 'cooldown'
+  | 'muted'
+  | 'degraded'
+  | 'waiting_confirmation';
+
+export interface WorkflowTransitionResult {
+  nextTask: WorkflowTaskState;
+  show: boolean;
+  reason: WorkflowTransitionReason;
+  conflict: boolean;
+  notice?: string;
+  isNewTask: boolean;
+}
+
+function stageToTaskPhase(stage?: Stage): 'exploring' | 'building' | 'testing' | undefined {
+  if (!stage) return undefined;
+  if (stage === 'implementation') return 'building';
+  if (stage === 'review_testing' || stage === 'release') return 'testing';
+  if (stage === 'idea' || stage === 'prd' || stage === 'architecture' || stage === 'task_breakdown') {
+    return 'exploring';
+  }
+  return undefined;
+}
+
+/**
+ * Stateful, LLM-free transition gate combining PE's event-based gating principles
+ * (transition trigger, cooldown, degraded-no-fire, charge-on-show) with sticky
+ * task state (bounce-backs, mute-until-new-task, and 2-turn fallback without transcripts).
+ */
+export function evaluateWorkflowTransition(input: {
+  root: string;
+  promptIndex: number;
+  promptText: string;
+  level: MaturityLevel;
+  prevTask: WorkflowTaskState;
+  currentStage?: Stage;
+  stageConfidence?: number;
+  lastStageDegraded?: boolean;
+  taskShifted?: boolean;
+  hasExplicitDirective?: boolean;
+  activity: TurnToolActivity;
+  milestone?: WorkflowMilestone;
+}): WorkflowTransitionResult {
+  const {
+    root,
+    promptIndex,
+    promptText,
+    level,
+    prevTask,
+    currentStage,
+    stageConfidence = 0,
+    lastStageDegraded = false,
+    taskShifted = false,
+    hasExplicitDirective = false,
+    activity,
+    milestone,
+  } = input;
+
+  // 1. Explicit Level 5 milestone commands always show and update task phase.
+  if (hasExplicitDirective) {
+    const phase: WorkflowTaskPhase =
+      milestone?.phase === 'finished'
+        ? 'done'
+        : milestone?.phase === 'implementation'
+          ? 'building'
+          : 'exploring';
+    const nextTask: WorkflowTaskState = {
+      phase,
+      shownForTask: phase === 'building',
+      shownForPhase: phase === 'building' ? 'building' : undefined,
+      mutedUntilNewTask: false,
+      lastPopupPromptIndex: prevTask.lastPopupPromptIndex,
+      lastShownLevel: prevTask.lastShownLevel,
+      pendingStage: undefined,
+      milestonePath: milestone?.path,
+    };
+    return { nextTask, show: true, reason: 'explicit_command', conflict: false, isNewTask: false };
+  }
+
+  const stageBucket = stageToTaskPhase(currentStage);
+  const highConfStage = !lastStageDegraded
+    && stageConfidence >= AGENT_MODE_MISMATCH_MIN_CONFIDENCE
+    && stageBucket !== undefined;
+  const negOrQ = isPlanOrQuestionPrompt(promptText, activity.sourceEdited);
+  const hasSourceEdit = activity.sourceEdited;
+  const hasTestSignal = activity.testEdited || activity.testRan;
+
+  // 2. Safety overrides: conflicts always bypass mute and cooldown.
+  if (milestone && (milestone.phase === 'planning' || milestone.phase === 'finished') && hasSourceEdit) {
+    return {
+      nextTask: { ...prevTask, milestonePath: milestone.path },
+      show: true,
+      reason: 'conflict',
+      conflict: true,
+      notice: `Conflict detected: the milestone is in ${milestone.phase} phase, but application files were edited this turn. Pause and confirm before continuing.`,
+      isNewTask: false,
+    };
+  }
+  if (hasSourceEdit && (negOrQ || (highConfStage && stageBucket === 'exploring'))) {
+    return {
+      nextTask: { ...prevTask, milestonePath: milestone?.path ?? prevTask.milestonePath },
+      show: true,
+      reason: 'conflict',
+      conflict: true,
+      notice: 'Conflict detected: your prompt looks like planning/no-code, but application files were edited this turn. Pause and confirm before continuing.',
+      isNewTask: false,
+    };
+  }
+
+  // 3. Level 5 candidate-done milestone + likely new feature prompt.
+  const milestoneDoneHint =
+    milestone?.phase === 'implementation'
+    && inspectMilestoneCompletion(root, milestone) === 'candidate_done'
+    && isLikelyNewMilestonePrompt(promptText);
+  if (milestoneDoneHint) {
+    return {
+      nextTask: {
+        ...prevTask,
+        phase: 'done',
+        mutedUntilNewTask: false,
+        pendingStage: undefined,
+        milestonePath: milestone.path,
+      },
+      show: true,
+      reason: 'milestone_done_hint',
+      conflict: false,
+      notice: `The active milestone (${milestone.path}) looks complete (all 3 docs present and all test-plan items checked). Say \`finish milestone\` then \`start milestone: <goal>\` if this is a new milestone, or continue here if it is a follow-up.`,
+      isNewTask: true,
+    };
+  }
+
+  // 4. Detect a new task and reset per-task dedup/mute (keep lastShownLevel & lastPopupPromptIndex).
+  const milestoneSwitched = Boolean(milestone?.path && prevTask.milestonePath && milestone.path !== prevTask.milestonePath);
+  const phraseNewTask = prevTask.phase !== 'idle'
+    && isLikelyNewMilestonePrompt(promptText)
+    && (prevTask.shownForTask || prevTask.mutedUntilNewTask);
+  const isNewTask = taskShifted || milestoneSwitched || phraseNewTask;
+
+  let task: WorkflowTaskState = isNewTask
+    ? {
+      phase: 'idle',
+      shownForTask: false,
+      shownForPhase: undefined,
+      mutedUntilNewTask: false,
+      lastPopupPromptIndex: prevTask.lastPopupPromptIndex,
+      lastShownLevel: prevTask.lastShownLevel,
+      pendingStage: undefined,
+      milestonePath: milestone?.path,
+    }
+    : {
+      ...prevTask,
+      milestonePath: milestone?.path ?? prevTask.milestonePath,
+    };
+
+  // Level changed mid-task: lift mute and allow re-guidance for the active phase.
+  const levelChanged = task.lastShownLevel !== undefined && task.lastShownLevel !== level;
+  if (levelChanged) {
+    task = {
+      ...task,
+      mutedUntilNewTask: false,
+      shownForPhase: undefined,
+    };
+  }
+
+  // Keep Level 5 planning/finished phases quiet for normal follow-up prompts once shown;
+  // if a deferred explicit milestone start/finish has not been surfaced yet, show it now.
+  if (milestone && (milestone.phase === 'planning' || milestone.phase === 'finished')) {
+    const phase: WorkflowTaskPhase = milestone.phase === 'finished' ? 'done' : 'exploring';
+    const deferredUnshown = prevTask.milestonePath !== milestone.path
+      || (milestone.phase === 'finished' && prevTask.phase !== 'done');
+    if (deferredUnshown) {
+      return {
+        nextTask: { ...task, phase, pendingStage: undefined, milestonePath: milestone.path },
+        show: true,
+        reason: 'explicit_command',
+        conflict: false,
+        isNewTask,
+      };
+    }
+    return {
+      nextTask: { ...task, phase, pendingStage: undefined },
+      show: false,
+      reason: 'silent_phase',
+      conflict: false,
+      isNewTask,
+    };
+  }
+
+  // 5. Update sticky task phase.
+  let nextPhase: WorkflowTaskPhase = task.phase;
+  let pendingStage: WorkflowTaskState['pendingStage'] = undefined;
+  let degradedBlocked = false;
+
+  if (hasSourceEdit) {
+    nextPhase = 'building';
+  } else if (hasTestSignal && !negOrQ) {
+    nextPhase = 'testing';
+  } else if (negOrQ) {
+    // Explicit planning / no-code prompt — bounce back silently to exploring.
+    nextPhase = 'exploring';
+  } else if (activity.readOnly) {
+    // A single Read turn mid-coding stays sticky unless high-conf stage confirms exploring.
+    if (task.phase === 'idle' || (highConfStage && stageBucket === 'exploring')) {
+      nextPhase = 'exploring';
+    }
+  } else if (!activity.hasTools) {
+    // No transcript tool activity (e.g. non-Claude agent or text-only turn).
+    if (lastStageDegraded) {
+      degradedBlocked = true;
+    } else if (highConfStage && stageBucket) {
+      if (stageBucket === 'exploring') {
+        if (task.phase === 'idle') {
+          nextPhase = 'exploring';
+        } else if (task.pendingStage === 'exploring') {
+          nextPhase = 'exploring';
+        } else if (task.phase !== 'exploring') {
+          pendingStage = 'exploring';
+        }
+      } else if (task.phase === stageBucket) {
+        nextPhase = stageBucket;
+      } else if (task.pendingStage === stageBucket) {
+        nextPhase = stageBucket;
+      } else {
+        // Require 2 consecutive turns agreeing before switching without tool evidence.
+        pendingStage = stageBucket;
+      }
+    }
+  }
+
+  const nextTask: WorkflowTaskState = {
+    ...task,
+    phase: nextPhase,
+    pendingStage,
+  };
+
+  // 6. Decide whether to show (3-moment rule, no toggles).
+  if (levelChanged && (nextPhase === 'building' || nextPhase === 'testing')) {
+    return { nextTask, show: true, reason: 'level_change', conflict: false, isNewTask };
+  }
+  if (nextTask.mutedUntilNewTask) {
+    return { nextTask, show: false, reason: 'muted', conflict: false, isNewTask };
+  }
+  if (degradedBlocked) {
+    return { nextTask, show: false, reason: 'degraded', conflict: false, isNewTask };
+  }
+  if (nextPhase === 'idle' || nextPhase === 'exploring' || nextPhase === 'done') {
+    return {
+      nextTask,
+      show: false,
+      reason: pendingStage ? 'waiting_confirmation' : 'silent_phase',
+      conflict: false,
+      isNewTask,
+    };
+  }
+
+  const inCooldown = !isNewTask
+    && nextTask.lastPopupPromptIndex !== undefined
+    && (promptIndex - nextTask.lastPopupPromptIndex) < WORKFLOW_POPUP_COOLDOWN_TURNS;
+
+  if (!nextTask.shownForTask && nextPhase === 'building') {
+    return inCooldown
+      ? { nextTask, show: false, reason: 'cooldown', conflict: false, isNewTask }
+      : { nextTask, show: true, reason: 'task_start', conflict: false, isNewTask };
+  }
+  if (nextTask.shownForTask && nextPhase === 'testing' && nextTask.shownForPhase !== 'testing' && level >= 3) {
+    return inCooldown
+      ? { nextTask, show: false, reason: 'cooldown', conflict: false, isNewTask }
+      : { nextTask, show: true, reason: 'phase_shift', conflict: false, isNewTask };
+  }
+  if (!nextTask.shownForTask && nextPhase === 'testing' && level >= 3) {
+    return inCooldown
+      ? { nextTask, show: false, reason: 'cooldown', conflict: false, isNewTask }
+      : { nextTask, show: true, reason: 'task_start', conflict: false, isNewTask };
+  }
+
+  return { nextTask, show: false, reason: 'already_shown', conflict: false, isNewTask };
 }

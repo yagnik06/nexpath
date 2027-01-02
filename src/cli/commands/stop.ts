@@ -549,6 +549,7 @@ export async function runStop(
     transcriptPath: payload.transcript_path,
     currentStage: mgr.current.currentStage,
     stageConfidence: mgr.current.stageConfidence,
+    lastStageDegraded: mgr.current.lastStageDegraded,
   };
   if (workflowLaunch) captureWorkflowMilestoneDirectiveAtStop(store, workflowTurn);
 

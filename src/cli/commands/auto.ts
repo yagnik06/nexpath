@@ -1587,6 +1587,8 @@ export async function runAuto(
   // ── 3. Process prompt → updates state (stage, history, counters) ─────────────
   mgr.processPrompt(store, input.promptText, classification, Date.now(),
     freqConfig.minStageChangeConfidence, streamBOverrides);
+  // Persist after processPrompt so an inactivity gap reset cannot wipe this turn's degraded flag.
+  mgr.setLastStageDegraded(store, stageResult.degraded);
   logger.debug('after_process', { stage: mgr.current.currentStage, stageConfidence: mgr.current.stageConfidence });
 
   // A degraded classification is the local keyword/TF-IDF guess, produced because the

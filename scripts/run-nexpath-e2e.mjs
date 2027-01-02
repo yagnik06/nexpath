@@ -190,7 +190,12 @@ try {
       setManualLevelOverride(db, demo.cwd, level);
       closeStore(db);
     };
-    const stopPayload = { cwd: demo.cwd, session_id: 'demo', hook_event_name: 'Stop', stop_hook_active: false, last_assistant_message: 'Done.' };
+    const editTranscript = join(demo.home, 'demo-edit.jsonl');
+    writeFileSync(editTranscript, [
+      JSON.stringify({ type: 'user', message: { content: 'Implement rate limiting for the API' } }),
+      JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Edit', input: { file_path: 'src/rate-limit.ts' } }] } }),
+    ].join('\n') + '\n');
+    const stopPayload = { cwd: demo.cwd, session_id: 'demo', hook_event_name: 'Stop', stop_hook_active: false, last_assistant_message: 'Done.', transcript_path: editTranscript };
     writeFileSync(hookInput, JSON.stringify(stopPayload));
     await setLevel(2);
     const timeout = await terminal(demo, stop);
@@ -223,6 +228,7 @@ try {
     console.log('PASS real Stop PTY: timeout, Compare past six seconds, Skip, Agree, level change, and Level 1 silence');
 
     await setLevel(2);
+    writeFileSync(hookInput, JSON.stringify({ cwd: demo.cwd, session_id: 'demo', hook_event_name: 'Stop', stop_hook_active: false, last_assistant_message: 'Done.' }));
     const learner = readLearnerState(demo.cwd);
     learner.observations = Array.from({ length: 4 }, (_, index) => ({
       candidateKey: 'test_creation', commandCategory: 'test_creation', source: 'transcript',

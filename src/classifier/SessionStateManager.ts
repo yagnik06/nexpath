@@ -388,6 +388,12 @@ export class SessionStateManager {
     saveState(store, this.state);
   }
 
+  /** Persist whether the most recent stage classification degraded to the offline fallback. */
+  setLastStageDegraded(store: Store, degraded: boolean): void {
+    this.state.lastStageDegraded = degraded;
+    saveState(store, this.state);
+  }
+
   /**
    * Record that an advisory was stored.  Sets lastAdvisoryPromptIndex so the
    * post-advisory cooldown gate in auto.ts suppresses rapid-fire follow-up advisories.
