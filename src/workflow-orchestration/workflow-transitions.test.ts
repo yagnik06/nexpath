@@ -274,6 +274,21 @@ describe('evaluateWorkflowTransition — multi-turn scenarios', () => {
       expect(sent).toBe(prepared2.content.basePrompt);
       expect(api.getTaskState(root, 'desktop-s1').shownForTask).toBe(true);
       expect(api.isWorkflowOrchestrationEcho(root, sent!)).toBe(true);
+
+      // Level selector & workflow editor helpers re-exported from the same barrel.
+      api.setManualLevelOverride(store, root, 4);
+      expect(api.effectiveWorkflowLevel(api.getUserDepthLevel(store, root))).toBe(4);
+      api.setManualLevelOverride(store, root, null);
+      expect(api.effectiveWorkflowLevel(api.getUserDepthLevel(store, root))).toBe(api.COLD_START_LEVEL);
+
+      const custom = api.emptyWorkflow();
+      custom[0].steps.push('Read relevant code first');
+      api.saveProjectWorkflow(store, root, custom);
+      const saved = api.getProjectWorkflow(store, root);
+      expect(saved.source).toBe('custom');
+      expect(saved.sections[0].steps).toEqual(['Read relevant code first']);
+      api.saveProjectWorkflow(store, root, api.emptyWorkflow());
+      expect(api.getProjectWorkflow(store, root).source).toBe('default');
     } finally {
       closeStore(store);
     }

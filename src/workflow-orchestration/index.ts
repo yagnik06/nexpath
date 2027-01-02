@@ -60,3 +60,31 @@ export {
   type PreparedWorkflowOffer,
   type PreparedWorkflowTurn,
 } from './stop-delivery.js';
+
+export type { MaturityLevel } from '../decision-session/content-template-schema.js';
+
+export {
+  COLD_START_LEVEL,
+  effectiveWorkflowLevel,
+  getUserDepthLevel,
+  setManualLevelOverride,
+  type UserDepthRow,
+} from '../store/user-depth-level.js';
+
+export {
+  ensureWorkflowFile,
+  getLearnedWorkflowEvidence,
+  getProjectWorkflow,
+  saveProjectWorkflow,
+} from '../store/project-workflow.js';
+
+export {
+  USER_WORKFLOW,
+  WORKFLOW_TOPICS,
+  defaultWorkflow,
+  emptyWorkflow,
+  isWorkflowSections,
+  isWorkflowStep,
+  type WorkflowSection,
+  type WorkflowTopic,
+} from '../store/workflow-topics.js';
